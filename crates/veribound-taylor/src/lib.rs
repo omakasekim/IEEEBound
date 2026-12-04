@@ -283,13 +283,11 @@ impl TaylorModel {
             if e == 0 {
                 continue;
             }
+            // u ∈ [−r, r] ⇒ uᵉ ∈ [0, rᵉ] (even e) or [−rᵉ, rᵉ] (odd e). The
+            // interval power rounds every intermediate product outward, which
+            // a single ulp step on `f64::powi` does not guarantee.
             let rr = self.radius[i];
-            let p = rr.powi(e as i32);
-            let u = if e % 2 == 0 {
-                Interval::new(0.0, hi_round(p))
-            } else {
-                Interval::new(lo_round(-p), hi_round(p))
-            };
+            let u = Interval::new(-rr, rr).powi(e as i32);
             r = r.mul(u);
         }
         r
@@ -382,8 +380,14 @@ impl TaylorModel {
             return self.constant(1.0);
         }
         if n < 0 {
-            return self.recip_tm().powi(-n);
+            // `unsigned_abs` avoids the overflow of `-i32::MIN`.
+            return self.recip_tm().powu(n.unsigned_abs());
         }
+        self.powu(n as u32)
+    }
+
+    /// Non-negative integer power by exponentiation by squaring.
+    fn powu(&self, n: u32) -> TaylorModel {
         let mut result = self.constant(1.0);
         let mut base = self.clone();
         let mut e = n;
@@ -680,5 +684,15 @@ mod tests {
         // at x = 0.5, exp(0.5) ≈ 1.6487
         let at = f.eval_at(&[0.5, 0.0]);
         assert!(at.contains(0.5_f64.exp()));
+    }
+
+    #[test]
+    fn powi_extreme_negative_exponent_does_not_panic() {
+        // `-i32::MIN` overflows; the reciprocal path must not negate it.
+        let b = BoxDomain::new(vec![Interval::new(2.0, 3.0)]);
+        let x = TaylorModel::variables(&b)[0].clone();
+        let r = x.powi(i32::MIN).bound_range();
+        // 2^-2147483648 underflows to 0, so the enclosure must contain [0, 0].
+        assert!(!r.is_empty() && r.lo <= 0.0 && r.hi >= 0.0);
     }
 }

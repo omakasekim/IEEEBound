@@ -20,7 +20,7 @@ domain clamping / empty intersection rather than by leaking `NaN`.
 
 ```sh
 cargo build --release   # build everything
-cargo test              # 21 unit + integration tests
+cargo test              # 34 unit + integration tests
 ```
 
 ## CLI usage (`veribound`)

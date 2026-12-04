@@ -87,6 +87,33 @@ fn enclosure(expr: &Expr, root: NodeId, bx: &BoxDomain, opts: &SolverOptions) ->
     }
 }
 
+/// Verified upper bound on `f` at the single point `p`: the upper end of the
+/// interval enclosure over the degenerate box `{p}`. A plain `f64` evaluation
+/// is *not* an upper bound (its rounding error can go either way). Returns
+/// `+∞` when `f` is undefined at `p` (empty enclosure).
+fn point_upper_bound(expr: &Expr, root: NodeId, p: &[f64]) -> f64 {
+    if p.iter().any(|x| x.is_nan()) {
+        return f64::INFINITY;
+    }
+    let pt = BoxDomain::new(p.iter().map(|&x| Interval::new(x, x)).collect());
+    let v = expr.eval_interval(root, &pt);
+    if v.is_empty() {
+        f64::INFINITY
+    } else {
+        v.hi
+    }
+}
+
+/// Upper end of an enclosure, or `+∞` when it is empty (an empty enclosure
+/// carries no information about the minimum and must not lower the bound).
+fn enclosure_upper(enc: Interval) -> f64 {
+    if enc.is_empty() {
+        f64::INFINITY
+    } else {
+        enc.hi
+    }
+}
+
 /// Monotonicity pruning: if `∂f/∂xᵢ` is strictly positive (negative) over the
 /// box, `f` is increasing (decreasing) in `xᵢ` and the minimum lies on the
 /// lower (upper) face, so the box is contracted to that face.
@@ -128,7 +155,9 @@ pub fn minimize_global(
     // upper bound (both are valid upper bounds on the minimum).
     let init_enc = enclosure(expr, root, domain, opts);
     let mp = domain.mid();
-    best_upper = best_upper.min(init_enc.hi).min(expr.eval_f64(root, &mp));
+    best_upper = best_upper
+        .min(enclosure_upper(init_enc))
+        .min(point_upper_bound(expr, root, &mp));
 
     heap.push(QueueItem {
         lb: init_enc.lo,
@@ -164,7 +193,7 @@ pub fn minimize_global(
 
         // Update the verified upper bound from a sample and the enclosure.
         let mp = bx.mid();
-        let fmid = expr.eval_f64(root, &mp);
+        let fmid = point_upper_bound(expr, root, &mp);
         best_upper = best_upper.min(fmid).min(enc.hi);
 
         let lb = enc.lo;
@@ -200,10 +229,13 @@ pub fn minimize_global(
     for (lb, _) in &leaves {
         best_lower = best_lower.min(*lb);
     }
+    let unprocessed = !heap.is_empty();
     while let Some(it) = heap.pop() {
         best_lower = best_lower.min(it.lb);
     }
-    if leaves.is_empty() {
+    if leaves.is_empty() && !unprocessed {
+        // Every box was pruned, so no box can hold a value below the best
+        // verified upper bound.
         best_lower = best_upper;
     }
 
@@ -237,9 +269,16 @@ pub fn interval_newton_1d(
     while let Some(x) = worklist.pop() {
         iters += 1;
         if iters > MAX_ITERS {
+            // Out of budget: return the unprocessed boxes as well, since any
+            // of them may still contain a root.
+            roots.push(x);
+            roots.extend(worklist.drain(..).filter(|b| !b.is_empty()));
             break;
         }
-        if x.is_empty() || x.width_up() <= eps {
+        if x.is_empty() {
+            continue;
+        }
+        if x.width_up() <= eps {
             roots.push(x);
             continue;
         }
@@ -260,9 +299,17 @@ pub fn interval_newton_1d(
             continue;
         }
 
+        // N(X) needs an *enclosure* of g(m); a rounded f64 value of g(m) can
+        // be off by far more than one ulp (cancellation).
         let m = x.mid();
-        let gm = g.eval_f64(g_root, &[m]);
-        let n = Interval::point(m).sub(Interval::point(gm).div(gprime));
+        let gm = g.eval_interval(g_root, &BoxDomain::new(vec![Interval::new(m, m)]));
+        if gm.is_empty() {
+            let (l, r) = split_interval(x);
+            worklist.push(l);
+            worklist.push(r);
+            continue;
+        }
+        let n = Interval::new(m, m).sub(gm.div(gprime));
         let contracted = x.intersect(n);
         if contracted.is_empty() {
             continue; // Newton proved there is no root in X
@@ -341,5 +388,75 @@ mod tests {
         let target = 0.7390851332151607;
         let hit = roots.iter().any(|r| r.contains(target));
         assert!(hit, "root {} not enclosed: {:?}", target, roots);
+    }
+
+    #[test]
+    fn upper_bound_is_not_taken_from_rounded_f64_samples() {
+        // f(x) = (x + 1e16) − 1e16 = x on [0.5, 1.5]; the true minimum is 0.5.
+        // In f64, (1 + 1e16) − 1e16 rounds to 0 at the midpoint x = 1, so a
+        // plain f64 sample is not a valid upper bound on the minimum.
+        let e = Expr::new(1);
+        let x = e.var(0);
+        let big = e.constant(1e16);
+        let f = e.sub(e.add(x, big), big);
+        let domain = BoxDomain::new(vec![Interval::new(0.5, 1.5)]);
+        let r = minimize_global(&e, f, &domain, &SolverOptions::default());
+        assert!(
+            r.best_lower <= 0.5 && 0.5 <= r.best_upper,
+            "true minimum 0.5 outside certified bracket [{}, {}]",
+            r.best_lower,
+            r.best_upper
+        );
+    }
+
+    #[test]
+    fn node_cap_keeps_a_valid_lower_bound() {
+        // With the node cap hit before any box reaches `eps`, the unprocessed
+        // queue still bounds the minimum from below; the bracket must not
+        // collapse to the upper bound.
+        let (e, root) = benchmarks::himmelblau();
+        let domain = BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)]);
+        let opts = SolverOptions {
+            eps: 1e-6,
+            max_nodes: 1,
+            ..Default::default()
+        };
+        let r = minimize_global(&e, root, &domain, &opts);
+        assert!(r.leaves.is_empty());
+        assert!(
+            r.best_lower <= 0.0 && 0.0 <= r.best_upper,
+            "global minimum 0 outside bracket [{}, {}]",
+            r.best_lower,
+            r.best_upper
+        );
+    }
+
+    #[test]
+    fn empty_domain_reports_no_feasible_point() {
+        // An empty box has no points: the minimum over it is +inf, not -inf.
+        let (e, root) = benchmarks::himmelblau();
+        let domain = BoxDomain::new(vec![Interval::new(2.0, 1.0), Interval::new(0.0, 1.0)]);
+        let r = minimize_global(&e, root, &domain, &SolverOptions::default());
+        assert!(r.leaves.is_empty());
+        assert_eq!(r.best_upper, f64::INFINITY);
+        assert_eq!(r.best_lower, f64::INFINITY);
+    }
+
+    #[test]
+    fn newton_keeps_unprocessed_boxes_when_iteration_cap_is_hit() {
+        // sin(x) on [-1000, 1000] has 637 roots; with eps = 0 the worklist
+        // cannot be exhausted, so iteration stops at the cap. Every root must
+        // still lie in some returned box.
+        let e = Expr::new(1);
+        let x = e.var(0);
+        let g = e.sin(x);
+        let roots = interval_newton_1d(&e, g, Interval::new(-1000.0, 1000.0), 0.0);
+        for k in -318i32..=318 {
+            let root = k as f64 * std::f64::consts::PI;
+            assert!(
+                roots.iter().any(|r| r.lo <= root + 1e-9 && r.hi >= root - 1e-9),
+                "root {k}*pi = {root} lost"
+            );
+        }
     }
 }

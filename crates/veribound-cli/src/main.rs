@@ -99,16 +99,48 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-fn parse_domain(s: &str) -> Option<BoxDomain> {
-    let vals: Vec<f64> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-    if vals.len() % 2 != 0 || vals.is_empty() {
-        return None;
+/// Parse `lo0,hi0,lo1,hi1,...` into a box with exactly `n_vars` dimensions.
+/// Every token must be a number (no NaN) and every pair must satisfy
+/// `lo ≤ hi`; anything else is rejected instead of being silently dropped.
+fn parse_domain(s: &str, n_vars: usize) -> Result<BoxDomain, String> {
+    let mut vals = Vec::new();
+    for tok in s.split(',') {
+        let v: f64 = tok
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad --domain value '{}'", tok.trim()))?;
+        if v.is_nan() {
+            return Err("--domain values must not be NaN".into());
+        }
+        vals.push(v);
     }
-    let dims: Vec<Interval> = vals
-        .chunks(2)
-        .map(|c| Interval::new(c[0], c[1]))
-        .collect();
-    Some(BoxDomain::new(dims))
+    if vals.len() != 2 * n_vars {
+        return Err(format!(
+            "--domain needs {} values (lo,hi for each of {} variables), got {}",
+            2 * n_vars,
+            n_vars,
+            vals.len()
+        ));
+    }
+    let mut dims = Vec::with_capacity(n_vars);
+    for (i, c) in vals.chunks(2).enumerate() {
+        if c[0] > c[1] {
+            return Err(format!("--domain dimension {i}: lower bound {} > upper bound {}", c[0], c[1]));
+        }
+        dims.push(Interval::new(c[0], c[1]));
+    }
+    Ok(BoxDomain::new(dims))
+}
+
+/// Parse an optional `--eps` value; it must be a positive number.
+fn parse_eps(args: &[String], default: f64) -> Result<f64, String> {
+    match get_arg(args, "--eps") {
+        None => Ok(default),
+        Some(s) => match s.parse::<f64>() {
+            Ok(v) if v > 0.0 => Ok(v),
+            _ => Err(format!("--eps must be a positive number, got '{s}'")),
+        },
+    }
 }
 
 fn cmd_minimize(args: &[String]) -> Result<(), String> {
@@ -116,22 +148,25 @@ fn cmd_minimize(args: &[String]) -> Result<(), String> {
         .and_then(|s| Bench::parse(&s))
         .ok_or("missing/invalid --bench")?;
     let json = args.iter().any(|a| a == "--json");
-    let eps: f64 = get_arg(args, "--eps").map(|s| s.parse().unwrap_or(1e-3)).unwrap_or(1e-3);
+    let eps = parse_eps(args, 1e-3)?;
     let mode = get_arg(args, "--mode").unwrap_or_else(|| "interval".to_string());
     let use_taylor = match mode.as_str() {
         "taylor" => true,
         "interval" => false,
         _ => return Err("--mode must be interval or taylor".into()),
     };
-    let degree: usize = get_arg(args, "--degree")
-        .map(|s| s.parse().unwrap_or(2).clamp(1, 4))
-        .unwrap_or(2);
+    let degree: usize = match get_arg(args, "--degree") {
+        None => 2,
+        Some(s) => match s.parse::<usize>() {
+            Ok(d) if (1..=4).contains(&d) => d,
+            _ => return Err(format!("--degree must be an integer in 1..=4, got '{s}'")),
+        },
+    };
+    let (expr, root) = bench.build();
     let domain = get_arg(args, "--domain")
-        .map(|s| parse_domain(&s).ok_or("bad --domain"))
+        .map(|s| parse_domain(&s, expr.n_vars()))
         .transpose()?
         .unwrap_or_else(|| bench.default_domain());
-
-    let (expr, root) = bench.build();
     let opts = SolverOptions {
         eps,
         use_taylor,
@@ -174,7 +209,7 @@ fn cmd_roots(args: &[String]) -> Result<(), String> {
         return Err(format!("unknown equation '{eq}'"));
     }
     let json = args.iter().any(|a| a == "--json");
-    let eps: f64 = get_arg(args, "--eps").map(|s| s.parse().unwrap_or(1e-9)).unwrap_or(1e-9);
+    let eps = parse_eps(args, 1e-9)?;
 
     let (expr, root) = build_equation(&eq);
     let domain = match eq.as_str() {
@@ -226,5 +261,65 @@ fn main() -> ExitCode {
             eprint!("{USAGE}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_domain_accepts_well_formed_box() {
+        let b = parse_domain("-1, 1,0,2.5", 2).unwrap();
+        assert_eq!(b.dim(), 2);
+        assert_eq!(b.get(0), Interval::new(-1.0, 1.0));
+        assert_eq!(b.get(1), Interval::new(0.0, 2.5));
+    }
+
+    #[test]
+    fn parse_domain_rejects_wrong_dimension() {
+        // Previously accepted and then panicked with an out-of-bounds index
+        // when the 2-D benchmark read variable 1.
+        assert!(parse_domain("-1,1", 2).is_err());
+        assert!(parse_domain("-1,1,0,1,0,1", 2).is_err());
+    }
+
+    #[test]
+    fn parse_domain_rejects_junk_tokens_instead_of_dropping_them() {
+        // "1,2,x,y" used to become the 1-D box [1, 2].
+        assert!(parse_domain("1,2,x,y", 2).is_err());
+        assert!(parse_domain("1,2,NaN,3", 2).is_err());
+    }
+
+    #[test]
+    fn parse_domain_rejects_reversed_bounds() {
+        // A reversed pair is the empty interval and used to print a bogus
+        // "minimum ∈ [-inf, -inf]".
+        assert!(parse_domain("2,1,0,1", 2).is_err());
+    }
+
+    #[test]
+    fn minimize_rejects_bad_numeric_flags() {
+        let base = ["--bench", "himmelblau"];
+        for extra in [
+            ["--eps", "abc"],
+            ["--eps", "0"],
+            ["--eps", "-1e-3"],
+            ["--degree", "7"],
+            ["--degree", "two"],
+            ["--domain", "-1,1"],
+        ] {
+            let a = args(&[base[0], base[1], extra[0], extra[1]]);
+            assert!(cmd_minimize(&a).is_err(), "{extra:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn roots_rejects_bad_eps() {
+        assert!(cmd_roots(&args(&["--eq", "cubic", "--eps", "nope"])).is_err());
     }
 }
