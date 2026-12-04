@@ -80,6 +80,69 @@ fn round_up(x: f64) -> f64 {
     }
 }
 
+/// Lower bound on the exact product `a·b` of two non-negative values.
+/// The result is clamped at `0` (a rounded-down zero would turn negative and
+/// break the monotonicity [`pow_down`] relies on) and a finite overflow is
+/// clamped at `f64::MAX` (the exact product is finite, so `+∞` is not a valid
+/// lower bound).
+#[inline]
+fn mul_down_nonneg(a: f64, b: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let p = a * b;
+    if p == f64::INFINITY && a.is_finite() && b.is_finite() {
+        f64::MAX
+    } else {
+        round_down(p).max(0.0)
+    }
+}
+
+/// Upper bound on the exact product `a·b` of two non-negative values.
+#[inline]
+fn mul_up_nonneg(a: f64, b: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    round_up(a * b)
+}
+
+/// Lower bound on `xⁿ` for `x ≥ 0`, `n ≥ 1` (square-and-multiply with every
+/// product rounded down).
+fn pow_down(x: f64, n: u32) -> f64 {
+    let mut result = 1.0;
+    let mut base = x;
+    let mut e = n;
+    loop {
+        if e & 1 == 1 {
+            result = mul_down_nonneg(result, base);
+        }
+        e >>= 1;
+        if e == 0 {
+            return result;
+        }
+        base = mul_down_nonneg(base, base);
+    }
+}
+
+/// Upper bound on `xⁿ` for `x ≥ 0`, `n ≥ 1` (square-and-multiply with every
+/// product rounded up).
+fn pow_up(x: f64, n: u32) -> f64 {
+    let mut result = 1.0;
+    let mut base = x;
+    let mut e = n;
+    loop {
+        if e & 1 == 1 {
+            result = mul_up_nonneg(result, base);
+        }
+        e >>= 1;
+        if e == 0 {
+            return result;
+        }
+        base = mul_up_nonneg(base, base);
+    }
+}
+
 /// Extended-real multiplication used by interval multiplication. The only NaN
 /// hazard in the four-corner product is `0 * ±∞`; for a closed interval the
 /// value `0` is itself an endpoint, so the true product set maps a zero corner
@@ -349,6 +412,11 @@ impl Interval {
     }
 
     /// Integer power `selfⁿ`.
+    ///
+    /// Endpoint powers are computed by [`pow_down`] / [`pow_up`], which round
+    /// every intermediate product in the safe direction. (`f64::powi` performs
+    /// several round-to-nearest multiplications, so its error can exceed the
+    /// single ulp that one `next_down`/`next_up` step covers, e.g. `13¹⁷`.)
     pub fn powi(self, n: i32) -> Interval {
         if self.is_empty() {
             return EMPTY;
@@ -359,10 +427,18 @@ impl Interval {
         if n > 0 {
             let nu = n as u32;
             if nu % 2 == 1 {
-                // odd power: monotone increasing
-                let lo = self.lo.powi(n);
-                let hi = self.hi.powi(n);
-                return Interval::new(round_down(lo), round_up(hi));
+                // odd power: monotone increasing, xⁿ = −|x|ⁿ for x < 0
+                let lo = if self.lo < 0.0 {
+                    -pow_up(-self.lo, nu)
+                } else {
+                    pow_down(self.lo, nu)
+                };
+                let hi = if self.hi < 0.0 {
+                    -pow_down(-self.hi, nu)
+                } else {
+                    pow_up(self.hi, nu)
+                };
+                return Interval::new(lo, hi);
             }
             // even power: xⁿ ≥ 0, min 0 if 0 ∈ [lo,hi], else min(|lo|,|hi|)ⁿ
             let m = self.lo.abs().min(self.hi.abs());
@@ -370,14 +446,17 @@ impl Interval {
             let lower = if self.lo <= 0.0 && 0.0 <= self.hi {
                 0.0
             } else {
-                m.powi(n)
+                pow_down(m, nu)
             };
-            let upper = mm.powi(n);
-            Interval::new(round_down(lower), round_up(upper))
+            Interval::new(lower, pow_up(mm, nu))
         } else {
             // negative power: xⁿ = 1 / xᵐ with m = −n. Use set-valued division
             // and take the hull so a base straddling 0 yields the correct
             // (possibly unbounded) enclosure instead of an unsound ∅.
+            if n == i32::MIN {
+                // `−i32::MIN` overflows; use xⁿ = (x^(n/2))² instead.
+                return self.powi(n / 2).powi(2);
+            }
             let pm = self.powi(-n);
             let pieces = ONE.extended_div(pm);
             let mut acc = EMPTY;
@@ -637,6 +716,59 @@ mod tests {
         // odd power is monotone
         let c = Interval::new(-2.0, 3.0);
         assert!(c.powi(3).contains_interval(Interval::new(-8.0, 27.0)));
+    }
+
+    /// Compare an f64 endpoint against an exact integer (`exact < 2^128`).
+    fn le_exact(x: f64, exact: u128) -> bool {
+        x < 0.0 || x.floor() as u128 <= exact
+    }
+    fn ge_exact(x: f64, exact: u128) -> bool {
+        x.is_infinite() || x.ceil() as u128 >= exact
+    }
+
+    #[test]
+    fn powi_encloses_exact_integer_powers() {
+        // f64::powi(13, 17) is off by more than one ulp, so a single
+        // next_down/next_up widening is not an enclosure. Check every power
+        // b^n < 2^128 of small integer bases against exact u128 arithmetic.
+        for b in 2u128..=64 {
+            let mut exact: u128 = 1;
+            for n in 1..=127i32 {
+                exact = match exact.checked_mul(b) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let r = Interval::new(b as f64, b as f64).powi(n);
+                assert!(
+                    le_exact(r.lo, exact) && ge_exact(r.hi, exact),
+                    "{b}^{n} = {exact} not enclosed by {r:?}"
+                );
+                // Odd powers of a negative base: (−b)ⁿ = −bⁿ.
+                if n % 2 == 1 {
+                    let neg = Interval::new(-(b as f64), -(b as f64)).powi(n);
+                    assert!(
+                        le_exact(-neg.hi, exact) && ge_exact(-neg.lo, exact),
+                        "(-{b})^{n} = -{exact} not enclosed by {neg:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn powi_handles_extreme_exponents() {
+        // −i32::MIN overflows; this must not panic and must stay sound.
+        let r = Interval::new(0.5, 2.0).powi(i32::MIN);
+        assert!(r.contains(0.0) || r.lo <= 0.0);
+        assert_eq!(r.hi, f64::INFINITY);
+        assert!(Interval::new(1.0, 1.0).powi(i32::MIN).contains(1.0));
+        // Large positive power that overflows f64 keeps a finite lower bound
+        // only when the exact value is finite.
+        let big = Interval::new(10.0, 10.0).powi(400);
+        assert!(big.lo <= f64::MAX && big.hi == f64::INFINITY);
+        // Underflow keeps a non-negative lower bound for even powers.
+        let tiny = Interval::new(-1e-200, 1e-200).powi(4);
+        assert!(tiny.lo <= 0.0 && tiny.hi >= 0.0);
     }
 
     #[test]
