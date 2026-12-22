@@ -72,10 +72,7 @@ impl BoxDomain {
 
     /// `true` iff `p ∈ self`.
     pub fn contains_point(&self, p: &[f64]) -> bool {
-        self.dims
-            .iter()
-            .zip(p.iter())
-            .all(|(d, &x)| d.contains(x))
+        self.dims.iter().zip(p.iter()).all(|(d, &x)| d.contains(x))
     }
 
     /// Split along the widest dimension at its midpoint.

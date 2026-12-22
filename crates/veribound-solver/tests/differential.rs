@@ -108,8 +108,14 @@ fn encloses(iv: Interval, v: f64) -> bool {
 #[test]
 fn random_expressions_are_enclosed() {
     // `VERIBOUND_DIFF_CASES` / `VERIBOUND_DIFF_SEED` run a longer search.
-    let cases: usize = std::env::var("VERIBOUND_DIFF_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
-    let seed: u64 = std::env::var("VERIBOUND_DIFF_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xC0FF_EE00_D15E_A5E5);
+    let cases: usize = std::env::var("VERIBOUND_DIFF_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    let seed: u64 = std::env::var("VERIBOUND_DIFF_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0xC0FF_EE00_D15E_A5E5);
     let mut rng = Rng(seed);
     let mut checked = 0usize;
     for case in 0..cases {
@@ -119,15 +125,17 @@ fn random_expressions_are_enclosed() {
         let dims: Vec<Interval> = (0..n_vars)
             .map(|_| {
                 let c = rng.range(-3.0, 3.0);
-                let w = rng.range(0.0, 1.0).powi(2) * 2.0 * if rng.below(8) == 0 { 50.0 } else { 1.0 };
+                let w =
+                    rng.range(0.0, 1.0).powi(2) * 2.0 * if rng.below(8) == 0 { 50.0 } else { 1.0 };
                 Interval::new(c - w, c + w)
             })
             .collect();
         let b = BoxDomain::new(dims.clone());
         let ie = e.eval_interval(root, &b);
         let (gv, _) = e.interval_gradient(root, &b);
-        let tms: Vec<(usize, TaylorModel)> =
-            (1..=4).map(|d| (d, TaylorModel::from_expr(&e, root, &b, d))).collect();
+        let tms: Vec<(usize, TaylorModel)> = (1..=4)
+            .map(|d| (d, TaylorModel::from_expr(&e, root, &b, d)))
+            .collect();
         for _ in 0..50 {
             let x: Vec<f64> = dims.iter().map(|d| rng.range(d.lo, d.hi)).collect();
             let v = reference(&e, root, &x);
@@ -135,8 +143,15 @@ fn random_expressions_are_enclosed() {
                 continue;
             }
             checked += 1;
-            assert!(encloses(ie, v), "case {case}: interval {ie:?} misses f({x:?}) = {v} box {dims:?} nodes {:?}", (0..e.len()).map(|i| e.node(i)).collect::<Vec<_>>());
-            assert!(encloses(gv, v), "case {case}: gradient value {gv:?} misses {v}");
+            assert!(
+                encloses(ie, v),
+                "case {case}: interval {ie:?} misses f({x:?}) = {v} box {dims:?} nodes {:?}",
+                (0..e.len()).map(|i| e.node(i)).collect::<Vec<_>>()
+            );
+            assert!(
+                encloses(gv, v),
+                "case {case}: gradient value {gv:?} misses {v}"
+            );
             for (d, tm) in &tms {
                 let r = tm.bound_range();
                 assert!(encloses(r, v), "case {case}: degree-{d} TM {r:?} misses f({x:?}) = {v} box {dims:?} nodes {:?}", (0..e.len()).map(|i| e.node(i)).collect::<Vec<_>>());

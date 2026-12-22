@@ -274,7 +274,11 @@ impl Interval {
             return f64::NAN;
         }
         if self.lo == f64::NEG_INFINITY {
-            return if self.hi == f64::INFINITY { 0.0 } else { self.hi };
+            return if self.hi == f64::INFINITY {
+                0.0
+            } else {
+                self.hi
+            };
         }
         if self.hi == f64::INFINITY {
             return self.lo;
@@ -333,10 +337,7 @@ impl Interval {
         if self.is_empty() || other.is_empty() {
             return EMPTY;
         }
-        Interval::new(
-            round_down(self.lo + other.lo),
-            round_up(self.hi + other.hi),
-        )
+        Interval::new(round_down(self.lo + other.lo), round_up(self.hi + other.hi))
     }
 
     /// `self − other`.
@@ -398,7 +399,11 @@ impl Interval {
         if other.lo > 0.0 || other.hi < 0.0 {
             // 0 ∉ divisor: ordinary division.
             let r = other.recip();
-            return if r.is_empty() { Vec::new() } else { vec![self.mul(r)] };
+            return if r.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.mul(r)]
+            };
         }
         if other.lo == 0.0 && other.hi == 0.0 {
             // Division by the exact zero set → no finite results.
@@ -811,7 +816,10 @@ mod tests {
         for x in [1e300, -1e300, f64::MAX, f64::MIN, 3e19, -3e19] {
             let s = Interval::new(x, x).sin();
             let c = Interval::new(x, x).cos();
-            assert!(s.contains(x.sin()) && c.contains(x.cos()), "{x}: {s:?} {c:?}");
+            assert!(
+                s.contains(x.sin()) && c.contains(x.cos()),
+                "{x}: {s:?} {c:?}"
+            );
         }
     }
 

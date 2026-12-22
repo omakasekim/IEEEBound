@@ -167,7 +167,12 @@ impl TaylorModel {
     // ------------------------------------------------------------- constructors
 
     fn zero_like(&self) -> TaylorModel {
-        TaylorModel::new(self.n_vars, self.degree, self.x0.clone(), self.radius.clone())
+        TaylorModel::new(
+            self.n_vars,
+            self.degree,
+            self.x0.clone(),
+            self.radius.clone(),
+        )
     }
 
     /// A Taylor model that is the constant `k`.
@@ -451,7 +456,13 @@ impl TaylorModel {
     /// Shared machinery for `f(a)` given the operand `a = self`:
     /// `coeffs[k] = f⁽ᵏ⁾(c)/k!`, `deriv` an interval enclosure of
     /// `f⁽ᵈ⁺¹⁾(ξ)` over `hull(c, x_int)`.
-    fn finish_series(&self, c: f64, x_int: Interval, coeffs: &[Interval], deriv: Interval) -> TaylorModel {
+    fn finish_series(
+        &self,
+        c: f64,
+        x_int: Interval,
+        coeffs: &[Interval],
+        deriv: Interval,
+    ) -> TaylorModel {
         let d = self.degree;
         // u = a − c, keeping the operand remainder. `shift(delta)` subtracts
         // `delta` from the constant term, so pass `+c`.
@@ -504,9 +515,7 @@ impl TaylorModel {
             return self.fallback(x_int.exp());
         };
         let ec = c.exp();
-        let coeffs: Vec<Interval> = (0..=self.degree)
-            .map(|k| iv(ec / factorial(k)))
-            .collect();
+        let coeffs: Vec<Interval> = (0..=self.degree).map(|k| iv(ec / factorial(k))).collect();
         let dom = x_int.hull(Interval::point(c));
         let deriv = dom.exp();
         self.finish_series(c, x_int, &coeffs, deriv)
@@ -682,7 +691,13 @@ fn recip_or_entire(x: Interval) -> Interval {
 
 impl fmt::Display for TaylorModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "T(x) range = {} (order {}, {} terms)", self.bound_range(), self.degree, self.terms.len())
+        write!(
+            f,
+            "T(x) range = {} (order {}, {} terms)",
+            self.bound_range(),
+            self.degree,
+            self.terms.len()
+        )
     }
 }
 
@@ -699,8 +714,12 @@ mod tests {
     fn variable_tm_encloses_box() {
         let vs = TaylorModel::variables(&box2());
         // x0 = 0, radius = 1 → range [-1, 1]
-        assert!(vs[0].bound_range().contains_interval(Interval::new(-1.0, 1.0)));
-        assert!(vs[1].bound_range().contains_interval(Interval::new(-1.0, 1.0)));
+        assert!(vs[0]
+            .bound_range()
+            .contains_interval(Interval::new(-1.0, 1.0)));
+        assert!(vs[1]
+            .bound_range()
+            .contains_interval(Interval::new(-1.0, 1.0)));
     }
 
     #[test]

@@ -310,28 +310,29 @@ fn eval_interval_inner(
     if let Some(v) = cache[node] {
         return v;
     }
-    let v = match &nodes[node] {
-        Node::Const(c) => Interval::point(*c),
-        Node::Var(i) => b.get(*i),
-        Node::Add(a, bb) => eval_interval_inner(nodes, *a, b, cache)
-            .add(eval_interval_inner(nodes, *bb, b, cache)),
-        Node::Sub(a, bb) => eval_interval_inner(nodes, *a, b, cache)
-            .sub(eval_interval_inner(nodes, *bb, b, cache)),
-        Node::Mul(a, bb) => eval_interval_inner(nodes, *a, b, cache)
-            .mul(eval_interval_inner(nodes, *bb, b, cache)),
-        Node::Div(a, bb) => {
-            let den = eval_interval_inner(nodes, *bb, b, cache);
-            eval_interval_inner(nodes, *a, b, cache).mul(safe_recip(den))
-        }
-        Node::Neg(a) => eval_interval_inner(nodes, *a, b, cache).neg(),
-        Node::Powi(a, n) => eval_interval_inner(nodes, *a, b, cache).powi(*n),
-        Node::Sqrt(a) => eval_interval_inner(nodes, *a, b, cache).sqrt(),
-        Node::Exp(a) => eval_interval_inner(nodes, *a, b, cache).exp(),
-        Node::Ln(a) => eval_interval_inner(nodes, *a, b, cache).ln(),
-        Node::Sin(a) => eval_interval_inner(nodes, *a, b, cache).sin(),
-        Node::Cos(a) => eval_interval_inner(nodes, *a, b, cache).cos(),
-        Node::Abs(a) => eval_interval_inner(nodes, *a, b, cache).abs(),
-    };
+    let v =
+        match &nodes[node] {
+            Node::Const(c) => Interval::point(*c),
+            Node::Var(i) => b.get(*i),
+            Node::Add(a, bb) => eval_interval_inner(nodes, *a, b, cache)
+                .add(eval_interval_inner(nodes, *bb, b, cache)),
+            Node::Sub(a, bb) => eval_interval_inner(nodes, *a, b, cache)
+                .sub(eval_interval_inner(nodes, *bb, b, cache)),
+            Node::Mul(a, bb) => eval_interval_inner(nodes, *a, b, cache)
+                .mul(eval_interval_inner(nodes, *bb, b, cache)),
+            Node::Div(a, bb) => {
+                let den = eval_interval_inner(nodes, *bb, b, cache);
+                eval_interval_inner(nodes, *a, b, cache).mul(safe_recip(den))
+            }
+            Node::Neg(a) => eval_interval_inner(nodes, *a, b, cache).neg(),
+            Node::Powi(a, n) => eval_interval_inner(nodes, *a, b, cache).powi(*n),
+            Node::Sqrt(a) => eval_interval_inner(nodes, *a, b, cache).sqrt(),
+            Node::Exp(a) => eval_interval_inner(nodes, *a, b, cache).exp(),
+            Node::Ln(a) => eval_interval_inner(nodes, *a, b, cache).ln(),
+            Node::Sin(a) => eval_interval_inner(nodes, *a, b, cache).sin(),
+            Node::Cos(a) => eval_interval_inner(nodes, *a, b, cache).cos(),
+            Node::Abs(a) => eval_interval_inner(nodes, *a, b, cache).abs(),
+        };
     cache[node] = Some(v);
     v
 }
@@ -375,7 +376,10 @@ pub mod benchmarks {
             let xi = e.var(i);
             let term = e.sub(
                 e.sqr(xi),
-                e.mul(e.constant(10.0), e.cos(e.mul(e.constant(2.0 * std::f64::consts::PI), xi))),
+                e.mul(
+                    e.constant(10.0),
+                    e.cos(e.mul(e.constant(2.0 * std::f64::consts::PI), xi)),
+                ),
             );
             acc = e.add(acc, term);
         }
@@ -388,7 +392,10 @@ pub mod benchmarks {
         let x = e.var(0);
         let y = e.var(1);
         let r2 = e.mul(e.constant(0.5), e.add(e.sqr(x), e.sqr(y)));
-        let t1 = e.mul(e.constant(-20.0), e.exp(e.mul(e.constant(-0.2), e.sqrt(r2))));
+        let t1 = e.mul(
+            e.constant(-20.0),
+            e.exp(e.mul(e.constant(-0.2), e.sqrt(r2))),
+        );
         let cx = e.cos(e.mul(e.constant(2.0 * std::f64::consts::PI), x));
         let cy = e.cos(e.mul(e.constant(2.0 * std::f64::consts::PI), y));
         let t2 = e.exp(e.mul(e.constant(0.5), e.add(cx, cy)));

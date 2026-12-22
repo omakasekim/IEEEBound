@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- CI (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy
+  --all-targets -D warnings`, tests in debug and release on Ubuntu and macOS,
+  the differential test at its default 3000 cases in each of those four
+  jobs, and `cargo audit` (0 advisories). It runs on pushes to `main`, tags
+  and pull requests.
+- `cargo fmt --all` applied so the format check passes (formatting only, no
+  code changes).
+
 ## 0.2.0 - 2026-12-22
 
 Soundness fixes found by a new randomized differential test. Each one could

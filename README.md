@@ -25,6 +25,10 @@ cargo test              # 39 unit + integration tests
 VERIBOUND_DIFF_CASES=60000 VERIBOUND_DIFF_SEED=7 cargo test --release --test differential
 ```
 
+CI runs fmt, clippy (`-D warnings`), the tests in debug and release on Ubuntu
+and macOS (including the 3000-case differential test) and `cargo audit` on
+every push and pull request.
+
 `crates/veribound-solver/tests/differential.rs` builds random expression trees
 over random boxes and checks that the interval, interval-AD and degree 1-4
 Taylor-model enclosures contain sampled `f64` values.

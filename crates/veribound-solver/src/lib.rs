@@ -243,7 +243,11 @@ pub fn minimize_global(
         best_upper,
         leaves: leaves.into_iter().map(|(_, b)| b).collect(),
         node_count,
-        mode: if opts.use_taylor { "taylor" } else { "interval" },
+        mode: if opts.use_taylor {
+            "taylor"
+        } else {
+            "interval"
+        },
     }
 }
 
@@ -254,12 +258,7 @@ pub fn minimize_global(
 /// of the derivative obtained by reverse-mode AD). When the derivative
 /// enclosure contains `0` the Newton operator is not applicable and the box is
 /// split cleanly.
-pub fn interval_newton_1d(
-    g: &Expr,
-    g_root: NodeId,
-    domain: Interval,
-    eps: f64,
-) -> Vec<Interval> {
+pub fn interval_newton_1d(g: &Expr, g_root: NodeId, domain: Interval, eps: f64) -> Vec<Interval> {
     let mut worklist = vec![domain];
     let mut roots: Vec<Interval> = Vec::new();
     let mut iters = 0usize;
@@ -328,7 +327,13 @@ pub fn interval_newton_1d(
 
 fn split_interval(x: Interval) -> (Interval, Interval) {
     let m = x.mid();
-    let m = if m <= x.lo { x.hi } else if m >= x.hi { x.lo } else { m };
+    let m = if m <= x.lo {
+        x.hi
+    } else if m >= x.hi {
+        x.lo
+    } else {
+        m
+    };
     (Interval::new(x.lo, m), Interval::new(m, x.hi))
 }
 
@@ -348,13 +353,23 @@ mod tests {
         let r = minimize_global(&e, root, &domain, &opts);
         assert!(r.best_lower <= 0.0, "lower bound must not exceed 0");
         assert!(r.best_upper >= 0.0, "upper bound must not be below 0");
-        assert!(r.best_upper < 0.2, "upper bound should be near 0, got {}", r.best_upper);
+        assert!(
+            r.best_upper < 0.2,
+            "upper bound should be near 0, got {}",
+            r.best_upper
+        );
 
-        let minima = [(3.0, 2.0), (-2.805118, 3.131312), (-3.779310, -3.283186), (3.584428, -1.848126)];
+        let minima = [
+            (3.0, 2.0),
+            (-2.805118, 3.131312),
+            (-3.779310, -3.283186),
+            (3.584428, -1.848126),
+        ];
         for &(mx, my) in &minima {
-            let found = r.leaves.iter().any(|b| {
-                (b.get(0).lo - mx).abs() < 0.5 && (b.get(1).lo - my).abs() < 0.5
-            });
+            let found = r
+                .leaves
+                .iter()
+                .any(|b| (b.get(0).lo - mx).abs() < 0.5 && (b.get(1).lo - my).abs() < 0.5);
             assert!(found, "minimum ({mx}, {my}) not isolated");
         }
     }
@@ -453,7 +468,9 @@ mod tests {
         for k in -318i32..=318 {
             let root = k as f64 * std::f64::consts::PI;
             assert!(
-                roots.iter().any(|r| r.lo <= root + 1e-9 && r.hi >= root - 1e-9),
+                roots
+                    .iter()
+                    .any(|r| r.lo <= root + 1e-9 && r.hi >= root - 1e-9),
                 "root {k}*pi = {root} lost"
             );
         }

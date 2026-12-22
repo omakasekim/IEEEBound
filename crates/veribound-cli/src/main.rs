@@ -56,10 +56,18 @@ impl Bench {
     }
     fn default_domain(self) -> BoxDomain {
         match self {
-            Bench::Himmelblau => BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)]),
-            Bench::Rosenbrock => BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)]),
-            Bench::Rastrigin => BoxDomain::new(vec![Interval::new(-5.12, 5.12), Interval::new(-5.12, 5.12)]),
-            Bench::Ackley => BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)]),
+            Bench::Himmelblau => {
+                BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)])
+            }
+            Bench::Rosenbrock => {
+                BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)])
+            }
+            Bench::Rastrigin => {
+                BoxDomain::new(vec![Interval::new(-5.12, 5.12), Interval::new(-5.12, 5.12)])
+            }
+            Bench::Ackley => {
+                BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)])
+            }
         }
     }
 }
@@ -125,7 +133,10 @@ fn parse_domain(s: &str, n_vars: usize) -> Result<BoxDomain, String> {
     let mut dims = Vec::with_capacity(n_vars);
     for (i, c) in vals.chunks(2).enumerate() {
         if c[0] > c[1] {
-            return Err(format!("--domain dimension {i}: lower bound {} > upper bound {}", c[0], c[1]));
+            return Err(format!(
+                "--domain dimension {i}: lower bound {} > upper bound {}",
+                c[0], c[1]
+            ));
         }
         dims.push(Interval::new(c[0], c[1]));
     }

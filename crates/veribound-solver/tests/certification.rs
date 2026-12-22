@@ -41,10 +41,22 @@ fn random_point(rng: &mut Rng, b: &BoxDomain) -> Vec<f64> {
 #[test]
 fn enclosure_soundness_on_benchmarks() {
     let benches: Vec<(&str, BoxDomain)> = vec![
-        ("himmelblau", BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)])),
-        ("rosenbrock", BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)])),
-        ("rastrigin", BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)])),
-        ("ackley", BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)])),
+        (
+            "himmelblau",
+            BoxDomain::new(vec![Interval::new(-5.0, 5.0), Interval::new(-5.0, 5.0)]),
+        ),
+        (
+            "rosenbrock",
+            BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)]),
+        ),
+        (
+            "rastrigin",
+            BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)]),
+        ),
+        (
+            "ackley",
+            BoxDomain::new(vec![Interval::new(-2.0, 2.0), Interval::new(-2.0, 2.0)]),
+        ),
     ];
 
     let mut rng = Rng::new(0x1234_5678_9abc_def0);
@@ -173,7 +185,11 @@ fn global_optimization_benchmarks_compare_modes() {
         let ri = minimize_global(&expr, root, &row.domain, &opts_i);
 
         // Taylor mode (order 3 for smooth functions, 4 for the quartics).
-        let degree = if row.name == "himmelblau" || row.name == "rosenbrock" { 4 } else { 3 };
+        let degree = if row.name == "himmelblau" || row.name == "rosenbrock" {
+            4
+        } else {
+            3
+        };
         let opts_t = SolverOptions {
             eps: row.eps,
             use_taylor: true,
@@ -183,10 +199,30 @@ fn global_optimization_benchmarks_compare_modes() {
         let rt = minimize_global(&expr, root, &row.domain, &opts_t);
 
         // Soundness: the true global minimum (0 for all four) must be bracketed.
-        assert!(ri.best_lower <= 0.0, "{}: interval lower {} > 0", row.name, ri.best_lower);
-        assert!(ri.best_upper >= 0.0, "{}: interval upper {} < 0", row.name, ri.best_upper);
-        assert!(rt.best_lower <= 0.0, "{}: taylor lower {} > 0", row.name, rt.best_lower);
-        assert!(rt.best_upper >= 0.0, "{}: taylor upper {} < 0", row.name, rt.best_upper);
+        assert!(
+            ri.best_lower <= 0.0,
+            "{}: interval lower {} > 0",
+            row.name,
+            ri.best_lower
+        );
+        assert!(
+            ri.best_upper >= 0.0,
+            "{}: interval upper {} < 0",
+            row.name,
+            ri.best_upper
+        );
+        assert!(
+            rt.best_lower <= 0.0,
+            "{}: taylor lower {} > 0",
+            row.name,
+            rt.best_lower
+        );
+        assert!(
+            rt.best_upper >= 0.0,
+            "{}: taylor upper {} < 0",
+            row.name,
+            rt.best_upper
+        );
 
         // The verified upper bound must be close to the known minimum.
         assert!(
@@ -236,9 +272,10 @@ fn himmelblau_isolates_four_minima_both_modes() {
         };
         let r = minimize_global(&e, root, &domain, &opts);
         for &(mx, my) in &minima {
-            let found = r.leaves.iter().any(|b| {
-                (b.get(0).lo - mx).abs() < 0.5 && (b.get(1).lo - my).abs() < 0.5
-            });
+            let found = r
+                .leaves
+                .iter()
+                .any(|b| (b.get(0).lo - mx).abs() < 0.5 && (b.get(1).lo - my).abs() < 0.5);
             assert!(found, "mode={mode}: minimum ({mx}, {my}) not isolated");
         }
     }
