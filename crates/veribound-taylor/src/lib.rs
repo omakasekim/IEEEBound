@@ -54,6 +54,11 @@ fn hi_round(x: f64) -> f64 {
 /// produced `v`.
 #[inline]
 fn iv(v: f64) -> Interval {
+    if !v.is_finite() {
+        // An overflowed or undefined coefficient carries no information. It
+        // must not become ∅ (inf − inf = NaN), which would read as "no value".
+        return Interval::ENTIRE;
+    }
     let m = (v.abs() * 16.0 + 16.0) * f64::EPSILON;
     Interval::new(lo_round(v - m), hi_round(v + m))
 }
@@ -216,6 +221,24 @@ impl TaylorModel {
             }
         }
         0.0
+    }
+
+    /// Expansion point for a unary series over the operand range `x_int`.
+    /// `None` when `x_int` is unbounded (no finite Lagrange remainder exists, so
+    /// callers fall back to the interval function). Otherwise the constant-term
+    /// midpoint, moved into `x_int` when it lies outside: a model with no
+    /// constant term reports `0`, which may be a singularity of `1/x` or `ln x`
+    /// far from the operand's range.
+    fn centre(&self, x_int: Interval) -> Option<f64> {
+        if x_int.is_empty() || !x_int.lo.is_finite() || !x_int.hi.is_finite() {
+            return None;
+        }
+        let c = self.constant_mid();
+        if c.is_finite() && x_int.contains(c) {
+            Some(c)
+        } else {
+            Some(x_int.mid())
+        }
     }
 
     /// Subtract a scalar from the constant term (shifting the expansion).
@@ -428,17 +451,15 @@ impl TaylorModel {
     /// Shared machinery for `f(a)` given the operand `a = self`:
     /// `coeffs[k] = f⁽ᵏ⁾(c)/k!`, `deriv` an interval enclosure of
     /// `f⁽ᵈ⁺¹⁾(ξ)` over `hull(c, x_int)`.
-    fn finish_series(&self, coeffs: &[Interval], deriv: Interval) -> TaylorModel {
+    fn finish_series(&self, c: f64, x_int: Interval, coeffs: &[Interval], deriv: Interval) -> TaylorModel {
         let d = self.degree;
-        let x_int = self.bound_range();
-        let c = self.constant_mid();
         // u = a − c, keeping the operand remainder. `shift(delta)` subtracts
         // `delta` from the constant term, so pass `+c`.
         let u = self.shift(c);
         let mut acc = self.constant_tm(coeffs[0]);
         let mut power = u.clone();
-        for k in 1..=d {
-            acc = acc.add(&power.scale(coeffs[k]));
+        for (k, &coeff) in coeffs.iter().enumerate().take(d + 1).skip(1) {
+            acc = acc.add(&power.scale(coeff));
             if k < d {
                 power = power.mul(&u);
             }
@@ -447,7 +468,12 @@ impl TaylorModel {
         let t = x_int.sub(Interval::point(c));
         let mag_t = t.mag();
         let fact = factorial(d + 1);
-        let rd = hi_round(deriv.mag() / fact * mag_t.powi((d + 1) as i32));
+        // Evaluated in interval arithmetic: `f64::powi` and the two products
+        // round to nearest several times, more than one ulp step can cover.
+        let rd = Interval::point(deriv.mag())
+            .div(Interval::point(fact))
+            .mul(Interval::new(0.0, mag_t).powi((d + 1) as i32))
+            .hi;
         let rem = acc.rem.add(Interval::new(-rd, rd));
         TaylorModel {
             n_vars: self.n_vars,
@@ -474,14 +500,16 @@ impl TaylorModel {
         if x_int.is_empty() {
             return self.fallback(Interval::EMPTY);
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(x_int.exp());
+        };
         let ec = c.exp();
         let coeffs: Vec<Interval> = (0..=self.degree)
             .map(|k| iv(ec / factorial(k)))
             .collect();
         let dom = x_int.hull(Interval::point(c));
         let deriv = dom.exp();
-        self.finish_series(&coeffs, deriv)
+        self.finish_series(c, x_int, &coeffs, deriv)
     }
 
     pub fn sin_tm(&self) -> TaylorModel {
@@ -489,7 +517,9 @@ impl TaylorModel {
         if x_int.is_empty() {
             return self.fallback(Interval::EMPTY);
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(x_int.sin());
+        };
         let sc = c.sin();
         let cc = c.cos();
         let coeffs: Vec<Interval> = (0..=self.degree)
@@ -503,7 +533,7 @@ impl TaylorModel {
                 iv(v / factorial(k))
             })
             .collect();
-        self.finish_series(&coeffs, Interval::new(-1.0, 1.0))
+        self.finish_series(c, x_int, &coeffs, Interval::new(-1.0, 1.0))
     }
 
     pub fn cos_tm(&self) -> TaylorModel {
@@ -511,7 +541,9 @@ impl TaylorModel {
         if x_int.is_empty() {
             return self.fallback(Interval::EMPTY);
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(x_int.cos());
+        };
         let cc = c.cos();
         let sc = c.sin();
         let coeffs: Vec<Interval> = (0..=self.degree)
@@ -525,7 +557,7 @@ impl TaylorModel {
                 iv(v / factorial(k))
             })
             .collect();
-        self.finish_series(&coeffs, Interval::new(-1.0, 1.0))
+        self.finish_series(c, x_int, &coeffs, Interval::new(-1.0, 1.0))
     }
 
     pub fn ln_tm(&self) -> TaylorModel {
@@ -537,7 +569,9 @@ impl TaylorModel {
             // Not differentiable near 0: fall back to the interval enclosure.
             return self.fallback(x_int.ln());
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(x_int.ln());
+        };
         // f⁽ᵏ⁾(c)/k! = (−1)^(k−1)/(k c^k) for k ≥ 1; k = 0 → ln(c).
         let coeffs: Vec<Interval> = (0..=self.degree)
             .map(|k| {
@@ -553,7 +587,7 @@ impl TaylorModel {
         // |f⁽ᵈ⁺¹⁾(x)| = d! / x^(d+1), decreasing → sup at dom.lo.
         let deriv = Interval::point(factorial(self.degree))
             .mul(Interval::point(dom.lo).powi(-(self.degree as i32 + 1)));
-        self.finish_series(&coeffs, deriv)
+        self.finish_series(c, x_int, &coeffs, deriv)
     }
 
     pub fn sqrt_tm(&self) -> TaylorModel {
@@ -565,7 +599,9 @@ impl TaylorModel {
             // Not differentiable at 0: interval fallback (still sound).
             return self.fallback(x_int.sqrt());
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(x_int.sqrt());
+        };
         let d = self.degree;
         let coeffs: Vec<Interval> = (0..=d)
             .map(|k| {
@@ -582,7 +618,7 @@ impl TaylorModel {
         let deriv = Interval::point(cd.abs())
             .mul(recip_or_entire(denom))
             .mul(Interval::new(-1.0, 1.0));
-        self.finish_series(&coeffs, deriv)
+        self.finish_series(c, x_int, &coeffs, deriv)
     }
 
     /// Reciprocal `1/self` (used for division and negative powers).
@@ -595,7 +631,9 @@ impl TaylorModel {
             // 0 ∈ range: reciprocal unbounded (or empty for exact zero).
             return self.fallback(recip_or_entire(x_int));
         }
-        let c = self.constant_mid();
+        let Some(c) = self.centre(x_int) else {
+            return self.fallback(recip_or_entire(x_int));
+        };
         let d = self.degree;
         // f⁽ᵏ⁾(c)/k! = (−1)^k / c^(k+1).
         let coeffs: Vec<Interval> = (0..=d)
@@ -605,10 +643,11 @@ impl TaylorModel {
             })
             .collect();
         let dom = x_int.hull(Interval::point(c));
-        // |f⁽ᵈ⁺¹⁾(x)| = (d+1)! / x^(d+2), decreasing → sup at dom.lo.
-        let deriv = Interval::point(factorial(d + 1))
-            .mul(Interval::point(dom.lo).powi(-(d as i32 + 2)));
-        self.finish_series(&coeffs, deriv)
+        // f⁽ᵈ⁺¹⁾(x) = (−1)^(d+1) (d+1)! / x^(d+2). Its magnitude peaks at the
+        // endpoint nearest zero, which is `dom.hi` for a negative range, so
+        // enclose it over the whole of `dom` (which excludes 0).
+        let deriv = Interval::point(factorial(d + 1)).mul(dom.powi(-(d as i32 + 2)));
+        self.finish_series(c, x_int, &coeffs, deriv)
     }
 
     pub fn abs_tm(&self) -> TaylorModel {
@@ -694,5 +733,56 @@ mod tests {
         let r = x.powi(i32::MIN).bound_range();
         // 2^-2147483648 underflows to 0, so the enclosure must contain [0, 0].
         assert!(!r.is_empty() && r.lo <= 0.0 && r.hi >= 0.0);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    /// A model with no constant term (an interval fallback) used to expand
+    /// `1/x` around `0`, outside the operand's range, which produced ∅.
+    #[test]
+    fn recip_of_fallback_model_is_not_empty() {
+        let b = BoxDomain::new(vec![Interval::new(-0.69, 0.29)]);
+        let e = Expr::new(1);
+        let x = e.var(0);
+        let l = e.ln(x);
+        let root = e.powi(l, -2);
+        for d in 1..=4 {
+            let r = TaylorModel::from_expr(&e, root, &b, d).bound_range();
+            let v = 0.27_f64.ln().powi(-2);
+            assert!(r.contains(v), "degree {d}: {r:?} misses {v}");
+        }
+    }
+
+    /// The Lagrange remainder of `1/x` must use the endpoint nearest zero:
+    /// for a negative range that is `hi`, not `lo`.
+    #[test]
+    fn recip_tm_sound_on_negative_range() {
+        let b = BoxDomain::new(vec![Interval::new(-3.0, -2.0)]);
+        let x = TaylorModel::variables(&b)[0].clone();
+        for d in 1..=4 {
+            let tm = TaylorModel::from_expr(
+                &{
+                    let e = Expr::new(1);
+                    let v = e.var(0);
+                    e.powi(v, -1);
+                    e
+                },
+                1,
+                &b,
+                d,
+            );
+            let r = x.recip_tm();
+            for i in 0..=100 {
+                let p = -3.0 + i as f64 / 100.0;
+                let exact = 1.0 / p;
+                assert!(tm.eval_at(&[p]).contains(exact), "degree {d}: 1/{p}");
+                if d == 1 {
+                    assert!(r.eval_at(&[p]).contains(exact), "recip_tm: 1/{p}");
+                }
+            }
+        }
     }
 }

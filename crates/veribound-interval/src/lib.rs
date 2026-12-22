@@ -58,23 +58,30 @@ pub const ZERO: Interval = Interval { lo: 0.0, hi: 0.0 };
 /// A degenerate one interval `[1, 1]`.
 pub const ONE: Interval = Interval { lo: 1.0, hi: 1.0 };
 
-/// Round `x` down toward `−∞` for use as a lower bound. Non-finite values are
-/// already exact endpoints (or NaN, which we leave alone so it is contained by
-/// [`Interval::is_empty`]).
+/// Round `x` down toward `−∞` for use as a lower bound. `−∞` is already an
+/// exact endpoint and NaN is left alone so it is contained by
+/// [`Interval::is_empty`]. A `+∞` lower bound only arises from a finite result
+/// that overflowed (for example `exp(710)` or `MAX + MAX`), so it is lowered to
+/// `f64::MAX`: `[+∞, +∞]` would contain no real number at all.
 #[inline]
 fn round_down(x: f64) -> f64 {
     if x.is_finite() {
         x.next_down()
+    } else if x == f64::INFINITY {
+        f64::MAX
     } else {
         x
     }
 }
 
-/// Round `x` up toward `+∞` for use as an upper bound.
+/// Round `x` up toward `+∞` for use as an upper bound (`−∞` from a negative
+/// overflow is raised to `−f64::MAX`).
 #[inline]
 fn round_up(x: f64) -> f64 {
     if x.is_finite() {
         x.next_up()
+    } else if x == f64::NEG_INFINITY {
+        f64::MIN
     } else {
         x
     }
@@ -157,6 +164,9 @@ fn mul_ext(x: f64, y: f64) -> f64 {
     }
 }
 
+// `add`/`sub`/`mul`/`div`/`neg` are the crate's published method API, used by
+// every other crate; renaming them to quiet clippy would break callers.
+#[allow(clippy::should_implement_trait)]
 impl Interval {
     /// The empty interval `[+∞, −∞]`.
     pub const EMPTY: Interval = Interval {
@@ -581,10 +591,16 @@ const FRAC_PI_2: f64 = std::f64::consts::FRAC_PI_2;
 /// at worst the enclosure is a little looser near an exact critical point,
 /// never too tight.
 fn critical_ks(lo: f64, hi: f64, p: f64) -> Vec<i64> {
+    // A degenerate interval holds a critical point only if a float equals
+    // p + kπ exactly, which never happens (π is irrational); skipping it also
+    // keeps huge point arguments away from the saturating `as i64` below.
+    if lo == hi {
+        return Vec::new();
+    }
     let pi = std::f64::consts::PI;
     let n0 = ((lo - p) / pi).floor() as i64;
     let mut out = Vec::new();
-    for k in (n0 - 1)..=(n0 + 3) {
+    for k in n0.saturating_sub(1)..=n0.saturating_add(3) {
         // Enclosure of the true irrational critical point p + kπ.
         let c = p + (k as f64) * pi;
         let c_lo = round_down(c);
@@ -769,6 +785,34 @@ mod tests {
         // Underflow keeps a non-negative lower bound for even powers.
         let tiny = Interval::new(-1e-200, 1e-200).powi(4);
         assert!(tiny.lo <= 0.0 && tiny.hi >= 0.0);
+    }
+
+    #[test]
+    fn overflowing_bounds_stay_finite_and_sound() {
+        // exp(710) ≈ 2.2e308 overflows f64 but is a real number: the
+        // enclosure must not be [+inf, +inf].
+        let e = Interval::point(710.0).exp();
+        assert!(!e.is_empty() && e.lo <= f64::MAX && e.hi == f64::INFINITY);
+        let m = Interval::point(f64::MAX);
+        let s = m.add(m);
+        assert!(s.lo <= f64::MAX && s.hi == f64::INFINITY, "{s:?}");
+        let p = Interval::point(1e200).mul(Interval::point(1e200));
+        assert!(p.lo <= f64::MAX && p.hi == f64::INFINITY, "{p:?}");
+        let n = Interval::point(-1e200).mul(Interval::point(1e200));
+        assert!(n.lo == f64::NEG_INFINITY && n.hi >= f64::MIN, "{n:?}");
+        let r = Interval::new(5e-324, 1.0).recip();
+        assert!(r.lo <= 1.0 && r.hi == f64::INFINITY, "{r:?}");
+    }
+
+    #[test]
+    fn sin_cos_huge_arguments_do_not_overflow() {
+        // floor(x / π) saturates at i64::MAX/MIN; the ±3 search window must
+        // not overflow (a debug-build panic before).
+        for x in [1e300, -1e300, f64::MAX, f64::MIN, 3e19, -3e19] {
+            let s = Interval::new(x, x).sin();
+            let c = Interval::new(x, x).cos();
+            assert!(s.contains(x.sin()) && c.contains(x.cos()), "{x}: {s:?} {c:?}");
+        }
     }
 
     #[test]

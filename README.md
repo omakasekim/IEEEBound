@@ -20,8 +20,14 @@ domain clamping / empty intersection rather than by leaking `NaN`.
 
 ```sh
 cargo build --release   # build everything
-cargo test              # 34 unit + integration tests
+cargo test              # 39 unit + integration tests
+# longer randomized soundness search (default: 3000 random expressions)
+VERIBOUND_DIFF_CASES=60000 VERIBOUND_DIFF_SEED=7 cargo test --release --test differential
 ```
+
+`crates/veribound-solver/tests/differential.rs` builds random expression trees
+over random boxes and checks that the interval, interval-AD and degree 1-4
+Taylor-model enclosures contain sampled `f64` values.
 
 ## CLI usage (`veribound`)
 
@@ -56,12 +62,15 @@ assert!(res.best_lower <= 0.0 && 0.0 <= res.best_upper);
 
 * **Outward rounding** — lower bounds use `f64::next_down`, upper bounds use
   `f64::next_up`; `−0.0`/`+0.0` and `±∞` are handled explicitly; `NaN` is
-  *contained* (treated as `∅`).
+  *contained* (treated as `∅`). A finite result that overflows keeps a finite
+  bound (`exp(710)` encloses as `[f64::MAX, +∞]`, never `[+∞, +∞]`).
 * **Domain discipline** — `sqrt(x<0) → ∅`, `ln(x≤0) → ∅` (or `−∞` lower bound
   when the domain is `(0, hi]`), `extended_div` never panics on `0 ∈ divisor`.
 * **Taylor models** — `T(x) = P_d(x−x₀) + I_r` with interval coefficients and a
   sound remainder bounding truncation **and** rounding. Remainders are
-  `O(width^{d+1})` for smooth functions.
+  `O(width^{d+1})` for smooth functions. The Lagrange remainder is computed in
+  interval arithmetic; an operand with an unbounded range falls back to the
+  interval function.
 * **Branch-and-bound** — boxes are discarded only when *provably* unable to
   contain the global minimum (lower-bound cutoff, upper-bound cutoff, or
   strict-sign monotonicity of a partial derivative).

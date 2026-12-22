@@ -120,8 +120,7 @@ fn enclosure_upper(enc: Interval) -> f64 {
 fn monotonic_prune(expr: &Expr, root: NodeId, bx: &BoxDomain) -> BoxDomain {
     let (_v, grads) = expr.interval_gradient(root, bx);
     let mut out = bx.clone();
-    for i in 0..out.dim() {
-        let g = grads[i];
+    for (i, &g) in grads.iter().enumerate().take(out.dim()) {
         if g.lo > 0.0 {
             let lo = out.get(i).lo;
             out.set(i, Interval::new(lo, lo));
