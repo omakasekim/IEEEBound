@@ -17,10 +17,14 @@
 //! Every arithmetic/transcendental operation returns an interval whose machine
 //! endpoints are *outside* the true real result:
 //!
-//! * lower bounds are pushed down with [`f64::next_down`];
-//! * upper bounds are pushed up with [`f64::next_up`];
-//! * `−0.0`/`+0.0` compare equal, so a rounded `0.0` endpoint is widened to
-//!   `±5e−324` as appropriate and still contains the exact value;
+//! * lower bounds are pushed down with [`f64::next_down`] and upper bounds are
+//!   pushed up with [`f64::next_up`] whenever the operation was inexact.
+//!   Sums recover their rounding error exactly, so an exact sum stays exact;
+//! * negation, and a product with an exact zero, are exact and not widened;
+//! * `exp`, `ln`, `sin` and `cos` come from the platform's math library, whose
+//!   accuracy Rust does not specify. Their bounds are widened by
+//!   [`LIBM_ULPS`] steps, so they hold as long as the library is accurate to
+//!   that many units in the last place (every mainstream libm is within 1);
 //! * infinite endpoints are never "rounded" further (they are already exact);
 //! * out-of-domain inputs (`ln(x)` for `x ≤ 0`, `sqrt(x)` for `x < 0`) are
 //!   handled by intersecting with the mathematical domain, returning [`EMPTY`]
@@ -84,6 +88,53 @@ fn round_up(x: f64) -> f64 {
         f64::MIN
     } else {
         x
+    }
+}
+
+/// Steps added on each side of a math-library result (`exp`, `ln`, `sin`,
+/// `cos`). IEEE-754 does not require those functions to be correctly rounded.
+pub const LIBM_ULPS: u32 = 4;
+
+/// `x` lowered by [`LIBM_ULPS`] steps.
+#[inline]
+fn libm_down(x: f64) -> f64 {
+    (0..LIBM_ULPS).fold(x, |v, _| round_down(v))
+}
+
+/// `x` raised by [`LIBM_ULPS`] steps.
+#[inline]
+fn libm_up(x: f64) -> f64 {
+    (0..LIBM_ULPS).fold(x, |v, _| round_up(v))
+}
+
+/// Rounding error `(a + b) − fl(a + b)`, exact for finite sums (Knuth's
+/// TwoSum; additions never lose bits to underflow).
+#[inline]
+fn sum_error(a: f64, b: f64, s: f64) -> f64 {
+    let bb = s - a;
+    (a - (s - bb)) + (b - bb)
+}
+
+/// Largest `f64` known to be ≤ the exact sum `a + b`.
+#[inline]
+fn add_down(a: f64, b: f64) -> f64 {
+    let s = a + b;
+    // A NaN error (an overflow inside TwoSum) counts as inexact.
+    if s.is_finite() && sum_error(a, b, s) >= 0.0 {
+        s
+    } else {
+        round_down(s)
+    }
+}
+
+/// Smallest `f64` known to be ≥ the exact sum `a + b`.
+#[inline]
+fn add_up(a: f64, b: f64) -> f64 {
+    let s = a + b;
+    if s.is_finite() && sum_error(a, b, s) <= 0.0 {
+        s
+    } else {
+        round_up(s)
     }
 }
 
@@ -266,25 +317,55 @@ impl Interval {
         round_up(self.width() * 0.5)
     }
 
-    /// Midpoint. For infinite endpoints a finite representative is returned.
-    /// Returns `NaN` for the empty interval.
+    /// Midpoint. For an unbounded interval a finite representative is
+    /// returned, strictly inside the interval whenever one exists, so that
+    /// repeated bisection makes progress. Returns `NaN` for the empty interval.
     #[inline]
     pub fn mid(self) -> f64 {
         if self.is_empty() {
             return f64::NAN;
         }
-        if self.lo == f64::NEG_INFINITY {
-            return if self.hi == f64::INFINITY {
+        // A point of (lo, +∞): zero, one, then doubling towards f64::MAX.
+        fn above(lo: f64) -> f64 {
+            if lo < 0.0 {
                 0.0
+            } else if lo < 1.0 {
+                1.0
             } else {
-                self.hi
-            };
+                (lo * 2.0).min(f64::MAX)
+            }
         }
-        if self.hi == f64::INFINITY {
-            return self.lo;
+        match (self.lo == f64::NEG_INFINITY, self.hi == f64::INFINITY) {
+            (true, true) => 0.0,
+            (true, false) => -above(-self.hi),
+            (false, true) => above(self.lo),
+            (false, false) => {
+                let w = self.hi - self.lo;
+                let m = if w.is_finite() {
+                    self.lo + w * 0.5
+                } else {
+                    // `hi − lo` overflowed, so both halves are huge and exact.
+                    self.lo * 0.5 + self.hi * 0.5
+                };
+                m.clamp(self.lo, self.hi)
+            }
         }
-        // Overflow-safe midpoint, clamped back into the interval.
-        (self.lo + (self.hi - self.lo) * 0.5).clamp(self.lo, self.hi)
+    }
+
+    /// `true` when some `f64` lies strictly between the endpoints, so that
+    /// [`Interval::bisect`] returns two strictly smaller halves.
+    #[inline]
+    pub fn is_splittable(self) -> bool {
+        let m = self.mid();
+        self.lo < m && m < self.hi
+    }
+
+    /// Split at the midpoint into `[lo, m]` and `[m, hi]`. The union is always
+    /// all of `self`; if `self` is not splittable one half equals `self`.
+    #[inline]
+    pub fn bisect(self) -> (Interval, Interval) {
+        let m = self.mid();
+        (Interval::new(self.lo, m), Interval::new(m, self.hi))
     }
 
     /// Magnitude `max(|lo|, |hi|)` rounded up (0 for empty).
@@ -320,13 +401,13 @@ impl Interval {
         Interval::new(self.lo.max(other.lo), self.hi.min(other.hi))
     }
 
-    /// Additive negation `−[lo, hi] = [−hi, −lo]`.
+    /// Additive negation `−[lo, hi] = [−hi, −lo]` (exact).
     #[inline]
     pub fn neg(self) -> Interval {
         if self.is_empty() {
             return EMPTY;
         }
-        Interval::new(round_down(-self.hi), round_up(-self.lo))
+        Interval::new(-self.hi, -self.lo)
     }
 
     // ------------------------------------------------------------- arithmetic
@@ -337,7 +418,7 @@ impl Interval {
         if self.is_empty() || other.is_empty() {
             return EMPTY;
         }
-        Interval::new(round_down(self.lo + other.lo), round_up(self.hi + other.hi))
+        Interval::new(add_down(self.lo, other.lo), add_up(self.hi, other.hi))
     }
 
     /// `self − other`.
@@ -351,6 +432,9 @@ impl Interval {
     pub fn mul(self, other: Interval) -> Interval {
         if self.is_empty() || other.is_empty() {
             return EMPTY;
+        }
+        if self == ZERO || other == ZERO {
+            return ZERO;
         }
         let c1 = mul_ext(self.lo, other.lo);
         let c2 = mul_ext(self.lo, other.hi);
@@ -375,6 +459,24 @@ impl Interval {
             Interval::new(round_down(1.0 / self.hi), round_up(1.0 / self.lo))
         } else {
             EMPTY // 0 ∈ [lo, hi]
+        }
+    }
+
+    /// Convex hull of `{1/x : x ∈ self, x ≠ 0}`: `[1/hi, +∞]` when only the
+    /// lower endpoint is zero, the whole line when `0` is interior, and
+    /// [`EMPTY`] only for the empty interval and `[0, 0]`.
+    #[inline]
+    pub fn recip_hull(self) -> Interval {
+        if self.is_empty() || self == ZERO {
+            EMPTY
+        } else if self.lo == 0.0 {
+            Interval::new(round_down(1.0 / self.hi).max(0.0), f64::INFINITY)
+        } else if self.hi == 0.0 {
+            Interval::new(f64::NEG_INFINITY, round_up(1.0 / self.lo).min(0.0))
+        } else if self.lo < 0.0 && self.hi > 0.0 {
+            ENTIRE
+        } else {
+            self.recip()
         }
     }
 
@@ -489,7 +591,13 @@ impl Interval {
             return EMPTY;
         }
         let lo_in = self.lo.max(0.0);
-        Interval::new(round_down(lo_in.sqrt()), round_up(self.hi.sqrt()))
+        // √0 = 0 exactly, and a square root is never negative.
+        let hi = if self.hi == 0.0 {
+            0.0
+        } else {
+            round_up(self.hi.sqrt())
+        };
+        Interval::new(round_down(lo_in.sqrt()).max(0.0), hi)
     }
 
     /// `exp([lo, hi])` (monotone increasing).
@@ -498,7 +606,7 @@ impl Interval {
         if self.is_empty() {
             return EMPTY;
         }
-        Interval::new(round_down(self.lo.exp()), round_up(self.hi.exp()))
+        Interval::new(libm_down(self.lo.exp()).max(0.0), libm_up(self.hi.exp()))
     }
 
     /// Natural logarithm, domain `(0, +∞)`. If the lower endpoint is ≤ 0 the
@@ -509,7 +617,7 @@ impl Interval {
             return EMPTY;
         }
         let lo_in = self.lo.max(0.0);
-        Interval::new(round_down(lo_in.ln()), round_up(self.hi.ln()))
+        Interval::new(libm_down(lo_in.ln()), libm_up(self.hi.ln()))
     }
 
     /// `sin([lo, hi])`, sound over any width.
@@ -521,8 +629,11 @@ impl Interval {
         if round_up(self.hi - self.lo) >= TAU_LO {
             return Interval::new(-1.0, 1.0);
         }
-        let mut lo = round_down(self.lo.sin().min(self.hi.sin()));
-        let mut hi = round_up(self.lo.sin().max(self.hi.sin()));
+        if self.lo < self.hi && self.mag() > TRIG_LIMIT {
+            return Interval::new(-1.0, 1.0);
+        }
+        let mut lo = libm_down(self.lo.sin().min(self.hi.sin())).max(-1.0);
+        let mut hi = libm_up(self.lo.sin().max(self.hi.sin())).min(1.0);
         // Extrema of sin occur at π/2 + kπ (k even → +1, k odd → −1).
         for k in critical_ks(self.lo, self.hi, FRAC_PI_2) {
             if k & 1 == 0 {
@@ -542,8 +653,11 @@ impl Interval {
         if round_up(self.hi - self.lo) >= TAU_LO {
             return Interval::new(-1.0, 1.0);
         }
-        let mut lo = round_down(self.lo.cos().min(self.hi.cos()));
-        let mut hi = round_up(self.lo.cos().max(self.hi.cos()));
+        if self.lo < self.hi && self.mag() > TRIG_LIMIT {
+            return Interval::new(-1.0, 1.0);
+        }
+        let mut lo = libm_down(self.lo.cos().min(self.hi.cos())).max(-1.0);
+        let mut hi = libm_up(self.lo.cos().max(self.hi.cos())).min(1.0);
         // Extrema of cos occur at kπ (k even → +1, k odd → −1).
         for k in critical_ks(self.lo, self.hi, 0.0) {
             if k & 1 == 0 {
@@ -583,34 +697,41 @@ impl Interval {
 /// of sin/cos is always a subset of `[−1, 1]`, returning `[−1, 1]` is *always*
 /// sound regardless of width, so the exact value here is immaterial.
 const TAU_LO: f64 = 2.0 * std::f64::consts::PI;
+/// Largest magnitude for which critical points are located. Beyond it the
+/// rounding error of `k·π` approaches a period, so a non-degenerate interval
+/// gets the full codomain `[−1, 1]` instead.
+const TRIG_LIMIT: f64 = 1e12;
 /// `π/2` as a plain f64 constant for critical-point indexing.
 const FRAC_PI_2: f64 = std::f64::consts::FRAC_PI_2;
 
 /// Return every integer `k` such that the *critical point* `p + kπ` may lie
 /// inside `[lo, hi]`. The caller only invokes this once the interval is known
-/// to span strictly less than `2π`, so at most three critical points can lie
-/// inside; `n0 = floor((lo − p)/π)` anchors the search and only a constant-size
-/// window is examined (no unbounded loop for very large coordinates).
+/// to span strictly less than `2π` and to stay within [`TRIG_LIMIT`], so at
+/// most three critical points can lie inside; `n0 = floor((lo − p)/π)` anchors
+/// the search and only a constant-size window is examined.
 ///
 /// Inclusion of `±1` (the extremal values of sin/cos) is the *sound* direction:
 /// at worst the enclosure is a little looser near an exact critical point,
 /// never too tight.
 fn critical_ks(lo: f64, hi: f64, p: f64) -> Vec<i64> {
     // A degenerate interval holds a critical point only if a float equals
-    // p + kπ exactly, which never happens (π is irrational); skipping it also
-    // keeps huge point arguments away from the saturating `as i64` below.
+    // p + kπ exactly, which never happens except at 0 = 0·π (π is irrational),
+    // where cos(0) is widened to 1 anyway.
     if lo == hi {
         return Vec::new();
     }
     let pi = std::f64::consts::PI;
     let n0 = ((lo - p) / pi).floor() as i64;
     let mut out = Vec::new();
-    for k in n0.saturating_sub(1)..=n0.saturating_add(3) {
-        // Enclosure of the true irrational critical point p + kπ.
-        let c = p + (k as f64) * pi;
-        let c_lo = round_down(c);
-        let c_hi = round_up(c);
-        if c_lo <= hi && c_hi >= lo {
+    for k in n0 - 1..=n0 + 3 {
+        // Enclosure of the true irrational critical point p + kπ. The error
+        // has four parts: π itself, p itself, the product and the sum. Each is
+        // at most ε/2 relative to |p| + |kπ|, so 4ε covers them with room to
+        // spare (one ulp of the result is less than the sum of the four).
+        let kp = (k as f64) * pi;
+        let c = p + kp;
+        let err = 4.0 * f64::EPSILON * (p.abs() + kp.abs());
+        if c - err <= hi && c + err >= lo {
             out.push(k);
         }
     }

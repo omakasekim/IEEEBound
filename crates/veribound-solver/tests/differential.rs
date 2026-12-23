@@ -4,6 +4,7 @@
 
 use veribound_expr::{Expr, Node, NodeId};
 use veribound_interval::{BoxDomain, Interval};
+use veribound_solver::{find_roots_1d, minimize_global, SolverOptions};
 use veribound_taylor::TaylorModel;
 
 struct Rng(u64);
@@ -161,4 +162,79 @@ fn random_expressions_are_enclosed() {
         }
     }
     assert!(checked > 10_000, "only {checked} finite samples");
+}
+
+/// No sampled value may lie below the certified lower bound, and the box
+/// holding the smallest sample may not be excluded by the upper bound.
+#[test]
+fn random_minima_are_bracketed() {
+    let mut rng = Rng(0x5EED);
+    let mut checked = 0;
+    for case in 0..1500 {
+        let e = Expr::new(1);
+        let root = random_expr(&mut rng, &e, 1, 4);
+        let c = rng.range(-3.0, 3.0);
+        let w = rng.range(0.0, 2.0);
+        let (lo, hi) = (c - w, c + w);
+        let opts = SolverOptions {
+            eps: 1e-4,
+            max_nodes: 300,
+            use_taylor: case % 2 == 0,
+            ..Default::default()
+        };
+        let domain = BoxDomain::new(vec![Interval::new(lo, hi)]);
+        let r = minimize_global(&e, root, &domain, &opts);
+        let at = |x: f64| reference(&e, root, &[x]);
+        let step = (hi - lo) / 2000.0;
+        let least = (0..=2000)
+            .map(|i| at((lo + step * i as f64).min(hi)))
+            .filter(|v| v.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        if least == f64::INFINITY {
+            continue;
+        }
+        checked += 1;
+        let slack = least.abs() * 1e-9 + 1e-9;
+        assert!(
+            r.best_lower <= least + slack,
+            "case {case}: sample {least} below the bound {}",
+            r.best_lower
+        );
+        assert!(r.best_lower <= r.best_upper, "case {case}");
+        // The upper bound is attained somewhere, so some surviving box must
+        // still be there to hold the minimum.
+        assert!(!r.leaves.is_empty() || !r.complete, "case {case}");
+    }
+    assert!(checked > 1000, "only {checked} cases");
+}
+
+/// Shift a random function so that it has a root at a chosen point; the root
+/// must be in one of the results.
+#[test]
+fn random_roots_are_found() {
+    let mut rng = Rng(0xB007);
+    let mut checked = 0;
+    for case in 0..1500 {
+        let e = Expr::new(1);
+        let f = random_expr(&mut rng, &e, 1, 3);
+        let x0 = rng.range(-3.0, 3.0);
+        let y0 = reference(&e, f, &[x0]);
+        let point = BoxDomain::new(vec![Interval::new(x0, x0)]);
+        let slope = e.interval_gradient(f, &point).1[0];
+        // Well-conditioned roots only: elsewhere rounding y0 moves the root.
+        if !y0.is_finite() || y0.abs() > 1e6 || slope.contains(0.0) || slope.mag() < 1e-2 {
+            continue;
+        }
+        checked += 1;
+        let g = e.sub(f, e.constant(y0));
+        let domain = Interval::new(x0 - rng.range(0.1, 5.0), x0 + rng.range(0.1, 5.0));
+        let roots = find_roots_1d(&e, g, domain, 1e-9);
+        let near = |r: Interval| r.lo - 1e-6 <= x0 && x0 <= r.hi + 1e-6;
+        assert!(
+            roots.iter().any(|r| near(r.interval)),
+            "case {case}: root {x0} of {:?} lost in {domain}: {roots:?}",
+            (0..e.len()).map(|i| e.node(i)).collect::<Vec<_>>()
+        );
+    }
+    assert!(checked > 500, "only {checked} cases");
 }

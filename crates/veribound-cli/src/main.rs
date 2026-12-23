@@ -1,23 +1,27 @@
-//! `veribound` — command-line interface for IEEEBound.
-//!
-//! Subcommands:
-//!   `minimize --bench <name> [--mode interval|taylor] [--degree D] [--eps E]
-//!             [--domain lo0,hi0,lo1,hi1,...] [--json]`
-//!   `roots   --eq <name> [--eps E] [--json]`
+//! `veribound` — command-line interface for IEEEBound. See [`USAGE`].
 
 use std::env;
 use std::process::ExitCode;
 
-use veribound_expr::{benchmarks, Expr, NodeId};
+use veribound_expr::{benchmarks, parse, Expr, NodeId};
 use veribound_interval::{BoxDomain, Interval};
-use veribound_solver::{interval_newton_1d, minimize_global, SolverOptions};
+use veribound_solver::{find_roots_1d, minimize_global, SolverOptions};
 
 const USAGE: &str = "\
 usage:
-  veribound minimize --bench <himmelblau|rosenbrock|rastrigin|ackley>
-                      [--mode <interval|taylor>] [--degree <1..=4>]
-                      [--eps <f64>] [--domain lo0,hi0,lo1,hi1] [--json]
-  veribound roots   --eq <cubic|cosx|sqrt2> [--eps <f64>] [--json]
+  veribound minimize (--expr <text> --domain <lo,hi,...> | --bench <name>)
+                     [--mode <interval|taylor>] [--degree <1..=4>]
+                     [--eps <width>] [--max-nodes <count>] [--json]
+  veribound roots    (--expr <text> --domain <lo,hi> | --eq <name>)
+                     [--eps <width>] [--json]
+  veribound --help | --version
+
+  --expr    an expression such as 'x^2 + 3*sin(y)': + - * / ^ (integer
+            exponents), sqrt exp ln sin cos abs, pi, e; every other name is a
+            variable
+  --domain  lo,hi for each variable, in alphabetical order (x2 before x10)
+  --bench   himmelblau, rosenbrock, rastrigin or ackley
+  --eq      cubic (x^3 - 2x - 5), cosx (cos x - x) or sqrt2 (x^2 - 2)
 ";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,39 +76,79 @@ impl Bench {
     }
 }
 
-fn build_equation(name: &str) -> (Expr, NodeId) {
-    let e = Expr::new(1);
-    let x = e.var(0);
+/// Built-in equations: text and default search interval.
+fn equation(name: &str) -> Option<(&'static str, Interval)> {
     match name {
-        // x^3 - 2x - 5 = 0
-        "cubic" => {
-            let x3 = e.powi(x, 3);
-            let twox = e.mul(e.constant(2.0), x);
-            let inner = e.sub(x3, twox);
-            let g = e.sub(inner, e.constant(5.0));
-            (e, g)
-        }
-        // cos(x) - x = 0
-        "cosx" => {
-            let cx = e.cos(x);
-            let g = e.sub(cx, x);
-            (e, g)
-        }
-        // x^2 - 2 = 0
-        "sqrt2" => {
-            let x2 = e.sqr(x);
-            let g = e.sub(x2, e.constant(2.0));
-            (e, g)
-        }
-        _ => (e, x),
+        "cubic" => Some(("x^3 - 2*x - 5", Interval::new(0.0, 4.0))),
+        "cosx" => Some(("cos(x) - x", Interval::new(-2.0, 2.0))),
+        "sqrt2" => Some(("x^2 - 2", Interval::new(0.0, 2.0))),
+        _ => None,
     }
 }
 
-fn get_arg(args: &[String], flag: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
+/// The parsed command line of one subcommand.
+struct Flags<'a> {
+    json: bool,
+    values: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Flags<'a> {
+    /// Accept only the flags in `known` (each takes a value) and `--json`. A
+    /// misspelt flag must not silently leave the default in force.
+    fn parse(args: &'a [String], known: &[&str]) -> Result<Flags<'a>, String> {
+        let mut flags = Flags {
+            json: false,
+            values: Vec::new(),
+        };
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            if flag == "--json" {
+                flags.json = true;
+            } else if !known.contains(&flag.as_str()) {
+                return Err(format!("unknown argument '{flag}'"));
+            } else if flags.get(flag).is_some() {
+                return Err(format!("{flag} is given twice"));
+            } else {
+                let value = it.next().ok_or(format!("{flag} needs a value"))?;
+                flags.values.push((flag, value));
+            }
+        }
+        Ok(flags)
+    }
+
+    fn get(&self, flag: &str) -> Option<&'a str> {
+        self.values
+            .iter()
+            .find(|(f, _)| *f == flag)
+            .map(|&(_, v)| v)
+    }
+}
+
+/// JSON has no infinity: an unbounded value becomes `null`. 17 decimals are
+/// enough to read back exactly the same `f64`.
+fn json_number(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x:.17e}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn json_interval(x: Interval) -> String {
+    format!("[{},{}]", json_number(x.lo), json_number(x.hi))
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Parse `lo0,hi0,lo1,hi1,...` into a box with exactly `n_vars` dimensions.
@@ -119,6 +163,10 @@ fn parse_domain(s: &str, n_vars: usize) -> Result<BoxDomain, String> {
             .map_err(|_| format!("bad --domain value '{}'", tok.trim()))?;
         if v.is_nan() {
             return Err("--domain values must not be NaN".into());
+        }
+        // "1e999" parses as infinity; only an explicit "inf" may mean that.
+        if v.is_infinite() && tok.contains(|c: char| c.is_ascii_digit()) {
+            return Err(format!("--domain value '{}' does not fit f64", tok.trim()));
         }
         vals.push(v);
     }
@@ -138,135 +186,236 @@ fn parse_domain(s: &str, n_vars: usize) -> Result<BoxDomain, String> {
                 c[0], c[1]
             ));
         }
+        if c[0] == c[1] && c[0].is_infinite() {
+            return Err(format!("--domain dimension {i} contains no real number"));
+        }
         dims.push(Interval::new(c[0], c[1]));
     }
     Ok(BoxDomain::new(dims))
 }
 
-/// Parse an optional `--eps` value; it must be a positive number.
-fn parse_eps(args: &[String], default: f64) -> Result<f64, String> {
-    match get_arg(args, "--eps") {
+/// Parse an optional `--eps` value; it must be a positive, finite number.
+fn parse_eps(flags: &Flags, default: f64) -> Result<f64, String> {
+    match flags.get("--eps") {
         None => Ok(default),
         Some(s) => match s.parse::<f64>() {
-            Ok(v) if v > 0.0 => Ok(v),
+            Ok(v) if v > 0.0 && v.is_finite() => Ok(v),
             _ => Err(format!("--eps must be a positive number, got '{s}'")),
         },
     }
 }
 
-fn cmd_minimize(args: &[String]) -> Result<(), String> {
-    let bench = get_arg(args, "--bench")
-        .and_then(|s| Bench::parse(&s))
-        .ok_or("missing/invalid --bench")?;
-    let json = args.iter().any(|a| a == "--json");
-    let eps = parse_eps(args, 1e-3)?;
-    let mode = get_arg(args, "--mode").unwrap_or_else(|| "interval".to_string());
-    let use_taylor = match mode.as_str() {
-        "taylor" => true,
-        "interval" => false,
+/// `name = value` for every variable of a leaf box.
+fn describe(vars: &[String], b: &BoxDomain) -> String {
+    let parts: Vec<String> = vars
+        .iter()
+        .zip(b.iter())
+        .map(|(v, iv)| format!("{v} in {iv}"))
+        .collect();
+    parts.join(", ")
+}
+
+fn cmd_minimize(args: &[String]) -> Result<String, String> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "--bench",
+            "--expr",
+            "--mode",
+            "--degree",
+            "--eps",
+            "--domain",
+            "--max-nodes",
+        ],
+    )?;
+    let eps = parse_eps(&flags, 1e-3)?;
+    let use_taylor = match flags.get("--mode") {
+        Some("taylor") => true,
+        Some("interval") | None => false,
         _ => return Err("--mode must be interval or taylor".into()),
     };
-    let degree: usize = match get_arg(args, "--degree") {
+    let degree: usize = match flags.get("--degree") {
         None => 2,
         Some(s) => match s.parse::<usize>() {
             Ok(d) if (1..=4).contains(&d) => d,
             _ => return Err(format!("--degree must be an integer in 1..=4, got '{s}'")),
         },
     };
-    let (expr, root) = bench.build();
-    let domain = get_arg(args, "--domain")
-        .map(|s| parse_domain(&s, expr.n_vars()))
-        .transpose()?
-        .unwrap_or_else(|| bench.default_domain());
+    let max_nodes = match flags.get("--max-nodes") {
+        None => SolverOptions::default().max_nodes,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => return Err(format!("--max-nodes must be a positive integer, got '{s}'")),
+        },
+    };
+    let (label, name, expr, root, vars, default) = match (flags.get("--bench"), flags.get("--expr"))
+    {
+        (Some(s), None) => {
+            let bench = Bench::parse(s).ok_or(format!("unknown --bench '{s}'"))?;
+            let (expr, root) = bench.build();
+            let vars = vec!["x".to_string(), "y".to_string()];
+            let domain = bench.default_domain();
+            ("bench", bench.name(), expr, root, vars, Some(domain))
+        }
+        (None, Some(s)) => {
+            let p = parse(s).map_err(|e| format!("--expr: {e}"))?;
+            ("expr", s, p.expr, p.root, p.vars, None)
+        }
+        _ => return Err("give either --bench or --expr".into()),
+    };
+    let domain = match (flags.get("--domain"), default) {
+        (Some(s), _) => parse_domain(s, expr.n_vars())?,
+        (None, Some(d)) => d,
+        (None, None) if vars.is_empty() => BoxDomain::new(Vec::new()),
+        (None, None) => return Err("--expr needs a --domain".into()),
+    };
     let opts = SolverOptions {
         eps,
+        max_nodes,
         use_taylor,
         taylor_degree: degree,
-        ..Default::default()
     };
     let r = minimize_global(&expr, root, &domain, &opts);
 
-    if json {
-        println!(
-            "{{\"bench\":\"{}\",\"mode\":\"{}\",\"degree\":{},\"eps\":{},\"best_lower\":{:.17e},\"best_upper\":{:.17e},\"node_count\":{},\"leaves\":{}}}",
-            bench.name(),
+    if flags.json {
+        return Ok(format!(
+            "{{\"{label}\":{},\"mode\":\"{}\",\"degree\":{degree},\"eps\":{eps},\"best_lower\":{},\"best_upper\":{},\"node_count\":{},\"complete\":{},\"leaves\":{}}}\n",
+            json_string(name),
             r.mode,
-            degree,
-            eps,
-            r.best_lower,
-            r.best_upper,
+            json_number(r.best_lower),
+            json_number(r.best_upper),
             r.node_count,
+            r.complete,
             r.leaves.len()
-        );
-    } else {
-        println!("bench      = {}", bench.name());
-        println!("mode       = {} (order {})", r.mode, degree);
-        println!("eps        = {eps}");
-        println!("domain     = {domain}");
-        println!("node count = {}", r.node_count);
-        println!("leaves     = {}", r.leaves.len());
-        println!("minimum ∈  [{:.12e}, {:.12e}]", r.best_lower, r.best_upper);
-        println!("bracket width = {:.3e}", r.bracket_width());
-        for (i, b) in r.leaves.iter().take(8).enumerate() {
-            println!("  leaf {i}: {b}");
-        }
+        ));
     }
-    Ok(())
+    let mode = if use_taylor {
+        format!("taylor (order {degree})")
+    } else {
+        "interval".to_string()
+    };
+    let mut out = format!(
+        "{label:<10} = {name}\nmode       = {mode}\neps        = {eps}\n\
+         domain     = {}\nnode count = {}\nleaves     = {}\n",
+        describe(&vars, &domain),
+        r.node_count,
+        r.leaves.len()
+    );
+    if r.best_lower == f64::INFINITY {
+        out.push_str("minimum    : the expression is undefined on the whole domain\n");
+        return Ok(out);
+    }
+    // All digits: rounding a certified bound for display could move it to the
+    // wrong side of the minimum.
+    out.push_str(&format!(
+        "minimum in [{:.17e}, {:.17e}]\nbracket width = {:.3e}\n",
+        r.best_lower,
+        r.best_upper,
+        r.bracket_width()
+    ));
+    if r.best_upper == f64::INFINITY {
+        out.push_str("note: no point was proven to be in the domain of the expression\n");
+    }
+    if !r.complete {
+        out.push_str(&format!(
+            "note: stopped after {max_nodes} nodes; the bracket holds, the leaves are incomplete\n"
+        ));
+    }
+    for (i, b) in r.leaves.iter().take(8).enumerate() {
+        out.push_str(&format!("  leaf {i}: {}\n", describe(&vars, b)));
+    }
+    if r.leaves.len() > 8 {
+        out.push_str(&format!("  ... and {} more\n", r.leaves.len() - 8));
+    }
+    Ok(out)
 }
 
-fn cmd_roots(args: &[String]) -> Result<(), String> {
-    let eq = get_arg(args, "--eq").ok_or("missing --eq")?;
-    if !["cubic", "cosx", "sqrt2"].contains(&eq.as_str()) {
-        return Err(format!("unknown equation '{eq}'"));
-    }
-    let json = args.iter().any(|a| a == "--json");
-    let eps = parse_eps(args, 1e-9)?;
-
-    let (expr, root) = build_equation(&eq);
-    let domain = match eq.as_str() {
-        "cubic" => Interval::new(0.0, 4.0),
-        "cosx" => Interval::new(-2.0, 2.0),
-        _ => Interval::new(0.0, 2.0),
+fn cmd_roots(args: &[String]) -> Result<String, String> {
+    let flags = Flags::parse(args, &["--eq", "--expr", "--eps", "--domain"])?;
+    let eps = parse_eps(&flags, 1e-9)?;
+    let (label, name, text, default) = match (flags.get("--eq"), flags.get("--expr")) {
+        (Some(s), None) => {
+            let (text, domain) = equation(s).ok_or(format!("unknown equation '{s}'"))?;
+            ("eq", s, text, Some(domain))
+        }
+        (None, Some(s)) => ("expr", s, s, None),
+        _ => return Err("give either --eq or --expr".into()),
     };
-    let roots = interval_newton_1d(&expr, root, domain, eps);
-
-    if json {
-        print!("{{\"eq\":\"{eq}\",\"eps\":{eps},\"roots\":[");
-        for (i, r) in roots.iter().enumerate() {
-            if i > 0 {
-                print!(",");
-            }
-            print!("[{:.17e},{:.17e}]", r.lo, r.hi);
-        }
-        println!("]}}");
-    } else {
-        println!("equation   = {eq}");
-        println!("eps        = {eps}");
-        println!("domain     = {domain}");
-        println!("roots      = {} found", roots.len());
-        for (i, r) in roots.iter().enumerate() {
-            println!("  root {i}: {r}");
-        }
+    let p = parse(text).map_err(|e| format!("--expr: {e}"))?;
+    if p.vars.len() != 1 {
+        return Err(format!(
+            "roots needs exactly one variable, '{text}' has {}",
+            p.vars.len()
+        ));
     }
-    Ok(())
+    let domain = match (flags.get("--domain"), default) {
+        (Some(s), _) => parse_domain(s, 1)?.get(0),
+        (None, Some(d)) => d,
+        (None, None) => return Err("--expr needs a --domain".into()),
+    };
+    let roots = find_roots_1d(&p.expr, p.root, domain, eps);
+    let verified = roots.iter().filter(|r| r.verified).count();
+
+    if flags.json {
+        let list = |verified: bool| {
+            let v: Vec<String> = roots
+                .iter()
+                .filter(|r| r.verified == verified)
+                .map(|r| json_interval(r.interval))
+                .collect();
+            v.join(",")
+        };
+        return Ok(format!(
+            "{{\"{label}\":{},\"eps\":{eps},\"roots\":[{}],\"candidates\":[{}]}}\n",
+            json_string(name),
+            list(true),
+            list(false)
+        ));
+    }
+    let mut out = format!(
+        "equation   : {text} = 0\neps        = {eps}\ndomain     = {domain}\n\
+         roots      = {verified} verified, {} unverified candidates\n",
+        roots.len() - verified
+    );
+    for r in &roots {
+        let kind = if r.verified {
+            "exactly one root in"
+        } else {
+            "possible roots in  "
+        };
+        out.push_str(&format!("  {kind} {}\n", r.interval));
+    }
+    Ok(out)
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    let result = if args.len() < 2 {
-        eprint!("{USAGE}");
-        return ExitCode::FAILURE;
-    } else if args[1] == "minimize" {
-        cmd_minimize(&args[2..])
-    } else if args[1] == "roots" {
-        cmd_roots(&args[2..])
-    } else {
-        eprint!("{USAGE}");
-        return ExitCode::FAILURE;
+    let args: Vec<String> = match env::args_os().map(|a| a.into_string()).collect() {
+        Ok(v) => v,
+        Err(a) => {
+            eprintln!("error: argument {a:?} is not valid UTF-8");
+            return ExitCode::FAILURE;
+        }
     };
-
+    let result = match args.get(1).map(String::as_str) {
+        Some("minimize") => cmd_minimize(&args[2..]),
+        Some("roots") => cmd_roots(&args[2..]),
+        Some("--help" | "-h" | "help") => Ok(USAGE.to_string()),
+        Some("--version" | "-V") => Ok(format!("veribound {}\n", env!("CARGO_PKG_VERSION"))),
+        Some(other) => Err(format!("unknown command '{other}'")),
+        None => Err("no command given".to_string()),
+    };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(text) => {
+            // A closed pipe (`veribound ... | head`) is not an error.
+            use std::io::Write;
+            match std::io::stdout().write_all(text.as_bytes()) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+                _ => ExitCode::SUCCESS,
+            }
+        }
         Err(e) => {
             eprintln!("error: {e}");
             eprint!("{USAGE}");
@@ -323,10 +472,62 @@ mod tests {
             ["--degree", "7"],
             ["--degree", "two"],
             ["--domain", "-1,1"],
+            ["--domain", "inf,inf,0,1"],
+            ["--domain", "0,1e999,0,1"],
+            ["--eps", "inf"],
+            ["--max-nodes", "0"],
+            ["--bench", "ackley"],
+            ["--expr", "x"],
+            // A typo used to be ignored and the default used.
+            ["--esp", "1e-6"],
         ] {
             let a = args(&[base[0], base[1], extra[0], extra[1]]);
             assert!(cmd_minimize(&a).is_err(), "{extra:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn json_output_has_no_infinities() {
+        // The upper bound overflows here; `inf` is not JSON.
+        let a = args(&[
+            "--bench",
+            "himmelblau",
+            "--domain",
+            "1e200,1e201,0,1",
+            "--json",
+        ]);
+        let out = cmd_minimize(&a).unwrap();
+        assert!(
+            out.contains("\"best_upper\":null") && !out.contains("inf"),
+            "{out}"
+        );
+        assert_eq!(json_string("a\"\\\n"), "\"a\\\"\\\\\\u000a\"");
+    }
+
+    #[test]
+    fn user_expressions() {
+        let out = cmd_minimize(&args(&[
+            "--expr",
+            "(b-1)^2 + (a+2)^2 + 3",
+            "--domain",
+            "-5,5,0,4",
+            "--eps",
+            "1e-4",
+        ]))
+        .unwrap();
+        assert!(
+            out.contains("a in [-5") && out.contains("minimum in ["),
+            "{out}"
+        );
+        let out = cmd_minimize(&args(&["--expr", "sqrt(-1-x*x)", "--domain", "-5,5"])).unwrap();
+        assert!(out.contains("undefined on the whole domain"), "{out}");
+        assert!(cmd_minimize(&args(&["--expr", "x +", "--domain", "0,1"])).is_err());
+        assert!(cmd_minimize(&args(&["--expr", "x"])).is_err());
+        let a = ["--expr", "x^3 - x", "--domain", "-2,2"];
+        assert!(cmd_roots(&args(&a))
+            .unwrap()
+            .contains("3 verified, 0 unverified"));
+        assert!(cmd_roots(&args(&["--expr", "x*y", "--domain", "0,1"])).is_err());
     }
 
     #[test]

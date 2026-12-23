@@ -15,13 +15,12 @@
 //!
 //! # Rounding policy
 //!
-//! Interval arithmetic on coefficients is fully outward-rounded. The only
-//! non-rigorous step is the *construction* of the Taylor coefficients
-//! `f⁽ᵏ⁾(c)/k!` of the elementary functions, which are produced by correctly
-//! rounded `f64` primitives and then inflated by a 16-ulp relative/absolute
-//! safety margin (see [`iv`]); that margin conservatively dominates the ~1 ulp
-//! error of each correctly-rounded primitive, so the resulting interval
-//! coefficient is a sound enclosure of the true real coefficient.
+//! Interval arithmetic on coefficients is fully outward-rounded. The Taylor
+//! coefficients `f⁽ᵏ⁾(c)/k!` of the elementary functions are computed with a
+//! few `f64` operations and then widened by a relative and absolute margin of
+//! 16 machine epsilons (see [`iv`]). That covers those operations as long as
+//! the platform's math library is accurate to a few ulps, which IEEE-754 does
+//! not guarantee but every mainstream library provides.
 
 use std::fmt;
 
@@ -50,7 +49,7 @@ fn hi_round(x: f64) -> f64 {
 
 /// Wrap a floating-point value in a sound interval coefficient: widen by a
 /// 16-ulp relative + absolute margin, then round outward. This dominates the
-/// accumulated error of the (correctly rounded) elementary-function call that
+/// accumulated error of the elementary-function call and the few operations that
 /// produced `v`.
 #[inline]
 fn iv(v: f64) -> Interval {
@@ -292,14 +291,21 @@ impl TaylorModel {
             }
             merged.push(t.clone());
         }
-        merged.retain(|t| !t.coeff.is_empty() && !(t.coeff.lo == 0.0 && t.coeff.hi == 0.0));
+        // An empty coefficient (a NaN constant) means "no value anywhere". It
+        // must not be dropped like a zero.
+        let rem = if merged.iter().any(|t| t.coeff.is_empty()) {
+            Interval::EMPTY
+        } else {
+            self.rem
+        };
+        merged.retain(|t| !(t.coeff.lo == 0.0 && t.coeff.hi == 0.0));
         TaylorModel {
             n_vars: self.n_vars,
             degree: self.degree,
             x0: self.x0.clone(),
             radius: self.radius.clone(),
             terms: merged,
-            rem: self.rem,
+            rem,
         }
     }
 

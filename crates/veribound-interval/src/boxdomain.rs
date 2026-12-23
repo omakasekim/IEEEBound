@@ -75,27 +75,33 @@ impl BoxDomain {
         self.dims.iter().zip(p.iter()).all(|(d, &x)| d.contains(x))
     }
 
+    /// The widest dimension that has an `f64` strictly between its endpoints,
+    /// or `None` when no dimension can be bisected any further.
+    pub fn widest_splittable_dim(&self) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, d) in self.dims.iter().enumerate() {
+            let w = d.width_up();
+            if d.is_splittable() && best.is_none_or(|(_, bw)| w > bw) {
+                best = Some((i, w));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
     /// Split along the widest dimension at its midpoint.
     pub fn split(&self) -> (BoxDomain, BoxDomain) {
         self.split_dim(self.widest_dim())
     }
 
-    /// Split along dimension `i` at its midpoint. For finite `lo < hi` the
-    /// midpoint is forced strictly inside so both children make progress.
+    /// Split along dimension `i` at its midpoint. The two halves always cover
+    /// the whole box. When no `f64` lies strictly between the endpoints (see
+    /// [`Interval::is_splittable`]) one half is the box itself.
     pub fn split_dim(&self, i: usize) -> (BoxDomain, BoxDomain) {
-        let d = self.dims[i];
-        let mut m = d.mid();
-        if d.lo.is_finite() && d.hi.is_finite() && d.lo < d.hi {
-            if m <= d.lo {
-                m = d.hi;
-            } else if m >= d.hi {
-                m = d.lo;
-            }
-        }
+        let (l, r) = self.dims[i].bisect();
         let mut left = self.clone();
         let mut right = self.clone();
-        left.dims[i] = Interval::new(d.lo, m);
-        right.dims[i] = Interval::new(m, d.hi);
+        left.dims[i] = l;
+        right.dims[i] = r;
         (left, right)
     }
 

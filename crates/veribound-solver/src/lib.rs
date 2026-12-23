@@ -1,6 +1,10 @@
 //! Certified branch-and-bound global minimization and interval Newton root
 //! isolation.
 
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeExamples;
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -15,7 +19,8 @@ pub struct SolverOptions {
     pub eps: f64,
     /// Safety cap on the number of processed nodes.
     pub max_nodes: usize,
-    /// Use Taylor-model enclosures (`true`) or plain interval (`false`).
+    /// Intersect every interval enclosure with a Taylor-model enclosure
+    /// (`true`) or use interval arithmetic alone (`false`).
     pub use_taylor: bool,
     /// Taylor-model order (1–4).
     pub taylor_degree: usize,
@@ -37,12 +42,16 @@ impl Default for SolverOptions {
 pub struct MinimizationResult {
     /// Verified lower bound: the global minimum is ≥ `best_lower`.
     pub best_lower: f64,
-    /// Verified upper bound: the global minimum is ≤ `best_upper`.
+    /// Verified upper bound: the global minimum is ≤ `best_upper`. It is `+∞`
+    /// when no point was proven to lie in the domain of the function.
     pub best_upper: f64,
     /// Boxes that survived pruning and may contain a global minimum.
     pub leaves: Vec<BoxDomain>,
     /// Number of nodes processed by the branch-and-bound loop.
     pub node_count: usize,
+    /// `false` when `max_nodes` stopped the search before every box reached
+    /// `eps`. The bracket is still valid, but `leaves` is then incomplete.
+    pub complete: bool,
     /// Enclosure mode used ("interval" or "taylor").
     pub mode: &'static str,
 }
@@ -58,6 +67,8 @@ impl MinimizationResult {
 struct QueueItem {
     lb: f64,
     bx: BoxDomain,
+    enc: Interval,
+    defined: bool,
 }
 
 impl PartialEq for QueueItem {
@@ -78,58 +89,65 @@ impl Ord for QueueItem {
     }
 }
 
-/// Enclosure of `expr` over `bx` in the selected mode.
-fn enclosure(expr: &Expr, root: NodeId, bx: &BoxDomain, opts: &SolverOptions) -> Interval {
-    if opts.use_taylor {
-        TaylorModel::from_expr(expr, root, bx, opts.taylor_degree).bound_range()
+/// Enclosure of `expr` over `bx` in the selected mode, and whether `expr` is
+/// proven to be defined on all of `bx`.
+fn enclosure(expr: &Expr, root: NodeId, bx: &BoxDomain, opts: &SolverOptions) -> (Interval, bool) {
+    let (iv, defined) = expr.eval_defined(root, bx);
+    if opts.use_taylor && !iv.is_empty() {
+        // Both contain the range, so the intersection does too.
+        let tm = TaylorModel::from_expr(expr, root, bx, opts.taylor_degree).bound_range();
+        (iv.intersect(tm), defined)
     } else {
-        expr.eval_interval(root, bx)
+        (iv, defined)
     }
 }
 
-/// Verified upper bound on `f` at the single point `p`: the upper end of the
-/// interval enclosure over the degenerate box `{p}`. A plain `f64` evaluation
-/// is *not* an upper bound (its rounding error can go either way). Returns
-/// `+∞` when `f` is undefined at `p` (empty enclosure).
-fn point_upper_bound(expr: &Expr, root: NodeId, p: &[f64]) -> f64 {
-    if p.iter().any(|x| x.is_nan()) {
-        return f64::INFINITY;
-    }
-    let pt = BoxDomain::new(p.iter().map(|&x| Interval::new(x, x)).collect());
-    let v = expr.eval_interval(root, &pt);
-    if v.is_empty() {
-        f64::INFINITY
-    } else {
-        v.hi
-    }
-}
-
-/// Upper end of an enclosure, or `+∞` when it is empty (an empty enclosure
-/// carries no information about the minimum and must not lower the bound).
-fn enclosure_upper(enc: Interval) -> f64 {
-    if enc.is_empty() {
+/// Upper end of an enclosure as an upper bound on the minimum. It is one only
+/// when the function is defined on the box: an enclosure can be non-empty
+/// where the function has no value at all (`sqrt(x − x − 1)`), so an unproven
+/// box gives `+∞`.
+fn verified_upper((enc, defined): (Interval, bool)) -> f64 {
+    if enc.is_empty() || !defined {
         f64::INFINITY
     } else {
         enc.hi
     }
 }
 
+/// Verified upper bound on `f` at the single point `p`: the upper end of the
+/// interval enclosure over the degenerate box `{p}`. A plain `f64` evaluation
+/// is *not* an upper bound (its rounding error can go either way). Returns
+/// `+∞` when `f` is not proven to be defined at `p`.
+fn point_upper_bound(expr: &Expr, root: NodeId, p: &[f64]) -> f64 {
+    let pt = BoxDomain::new(p.iter().map(|&x| Interval::new(x, x)).collect());
+    verified_upper(expr.eval_defined(root, &pt))
+}
+
 /// Monotonicity pruning: if `∂f/∂xᵢ` is strictly positive (negative) over the
 /// box, `f` is increasing (decreasing) in `xᵢ` and the minimum lies on the
-/// lower (upper) face, so the box is contracted to that face.
-fn monotonic_prune(expr: &Expr, root: NodeId, bx: &BoxDomain) -> BoxDomain {
-    let (_v, grads) = expr.interval_gradient(root, bx);
+/// lower (upper) face, so the box is contracted to that face. This needs `f` to
+/// be defined on the whole box (`1/x` has a negative derivative on both sides
+/// of its pole). Returns `None` when nothing was contracted.
+fn monotonic_prune(expr: &Expr, root: NodeId, bx: &BoxDomain) -> Option<BoxDomain> {
+    let grads = expr.gradient_if_defined(root, bx)?;
     let mut out = bx.clone();
-    for (i, &g) in grads.iter().enumerate().take(out.dim()) {
-        if g.lo > 0.0 {
-            let lo = out.get(i).lo;
-            out.set(i, Interval::new(lo, lo));
+    for (i, &g) in grads.iter().enumerate() {
+        let d = bx.get(i);
+        let face = if g.is_empty() || d.lo == d.hi {
+            continue;
+        } else if g.lo > 0.0 {
+            d.lo
         } else if g.hi < 0.0 {
-            let hi = out.get(i).hi;
-            out.set(i, Interval::new(hi, hi));
+            d.hi
+        } else {
+            continue;
+        };
+        // An unbounded box has no face there.
+        if face.is_finite() {
+            out.set(i, Interval::new(face, face));
         }
     }
-    out
+    (out != *bx).then_some(out)
 }
 
 /// Certified global minimization of `expr` (root `root`) over `domain`.
@@ -137,112 +155,113 @@ fn monotonic_prune(expr: &Expr, root: NodeId, bx: &BoxDomain) -> BoxDomain {
 /// The returned `[best_lower, best_upper]` bracket is guaranteed to contain the
 /// true global minimum (subject to the enclosure soundness of the underlying
 /// interval/Taylor arithmetic). Boxes are pruned only when they are *provably*
-/// unable to contain a global minimum: lower-bound cutoff, upper-bound cutoff,
-/// or monotonicity.
+/// unable to contain a global minimum: lower-bound cutoff or monotonicity.
+///
+/// Points where `expr` is undefined are not part of the domain. If it is
+/// undefined everywhere, both bounds are `+∞`.
+///
+/// # Panics
+///
+/// When `domain` has fewer dimensions than `expr` has variables.
 pub fn minimize_global(
     expr: &Expr,
     root: NodeId,
     domain: &BoxDomain,
     opts: &SolverOptions,
 ) -> MinimizationResult {
+    assert!(
+        domain.dim() >= expr.n_vars(),
+        "the domain has {} dimensions, the expression {} variables",
+        domain.dim(),
+        expr.n_vars()
+    );
     let mut heap: BinaryHeap<QueueItem> = BinaryHeap::new();
     let mut best_upper = f64::INFINITY;
     let mut leaves: Vec<(f64, BoxDomain)> = Vec::new();
     let mut node_count = 0usize;
 
-    // Seed the verified upper bound with the midpoint sample and the enclosure
-    // upper bound (both are valid upper bounds on the minimum).
-    let init_enc = enclosure(expr, root, domain, opts);
-    let mp = domain.mid();
-    best_upper = best_upper
-        .min(enclosure_upper(init_enc))
-        .min(point_upper_bound(expr, root, &mp));
+    let push = |heap: &mut BinaryHeap<QueueItem>, bx: BoxDomain, best_upper: f64| {
+        let (enc, defined) = enclosure(expr, root, &bx, opts);
+        // An empty enclosure proves that the box has no feasible point.
+        if !enc.is_empty() && enc.lo <= best_upper {
+            heap.push(QueueItem {
+                lb: enc.lo,
+                bx,
+                enc,
+                defined,
+            });
+        }
+    };
+    push(&mut heap, domain.clone(), best_upper);
 
-    heap.push(QueueItem {
-        lb: init_enc.lo,
-        bx: domain.clone(),
-    });
-
-    while let Some(item) = heap.pop() {
+    while node_count < opts.max_nodes {
+        let Some(item) = heap.pop() else { break };
         node_count += 1;
-        let bx = item.bx;
+        let QueueItem {
+            lb,
+            mut bx,
+            mut enc,
+            mut defined,
+        } = item;
 
-        // Upper-bound cutoff: this box's best possible value exceeds the best
-        // value already found elsewhere, so it cannot contain the minimum.
-        if item.lb > best_upper {
-            continue;
-        }
-
-        let enc = enclosure(expr, root, &bx, opts);
-        if enc.is_empty() {
-            continue; // no feasible point in this box
-        }
-        if enc.lo > best_upper {
-            continue; // lower-bound prune
+        // Lower-bound cutoff: this box's best possible value exceeds a value
+        // that is attained elsewhere. The heap is ordered, so the same holds
+        // for every box still queued.
+        if lb > best_upper {
+            heap.clear();
+            break;
         }
 
         // Monotonicity contraction (sound: only removes provably non-minimal
-        // faces).
-        let bx = monotonic_prune(expr, root, &bx);
-
-        let enc = enclosure(expr, root, &bx, opts);
-        if enc.is_empty() || enc.lo > best_upper {
-            continue;
+        // points).
+        if let Some(face) = monotonic_prune(expr, root, &bx) {
+            let (e, d) = enclosure(expr, root, &face, opts);
+            // The face is part of the box, so both enclosures hold on it.
+            (bx, enc, defined) = (face, e.intersect(enc), d || defined);
+            if enc.is_empty() || enc.lo > best_upper {
+                continue;
+            }
         }
 
         // Update the verified upper bound from a sample and the enclosure.
-        let mp = bx.mid();
-        let fmid = point_upper_bound(expr, root, &mp);
-        best_upper = best_upper.min(fmid).min(enc.hi);
-
+        best_upper = best_upper
+            .min(point_upper_bound(expr, root, &bx.mid()))
+            .min(verified_upper((enc, defined)));
         let lb = enc.lo;
-        if lb > best_upper {
-            continue;
-        }
 
-        // Termination: box or its enclosure is small enough.
-        if bx.diameter() <= opts.eps || enc.width_up() <= opts.eps {
+        // Termination: the box or its enclosure is small enough, or the box
+        // has no f64 left to split at.
+        let split = bx.widest_splittable_dim();
+        let (Some(dim), false) = (
+            split,
+            bx.diameter() <= opts.eps || enc.width_up() <= opts.eps,
+        ) else {
             leaves.push((lb, bx));
             continue;
-        }
+        };
 
-        // Split along the widest dimension and enqueue sound children.
-        let (l, r) = bx.split();
-        let el = enclosure(expr, root, &l, opts);
-        let er = enclosure(expr, root, &r, opts);
-        if !el.is_empty() && el.lo <= best_upper {
-            heap.push(QueueItem { lb: el.lo, bx: l });
-        }
-        if !er.is_empty() && er.lo <= best_upper {
-            heap.push(QueueItem { lb: er.lo, bx: r });
-        }
-
-        if node_count >= opts.max_nodes {
-            break;
-        }
+        let (l, r) = bx.split_dim(dim);
+        push(&mut heap, l, best_upper);
+        push(&mut heap, r, best_upper);
     }
 
     // Global lower bound = min lower bound over all still-alive boxes (leaves
-    // plus any un-processed queue entries).
-    let mut best_lower = f64::INFINITY;
-    for (lb, _) in &leaves {
-        best_lower = best_lower.min(*lb);
-    }
-    let unprocessed = !heap.is_empty();
-    while let Some(it) = heap.pop() {
-        best_lower = best_lower.min(it.lb);
-    }
-    if leaves.is_empty() && !unprocessed {
-        // Every box was pruned, so no box can hold a value below the best
-        // verified upper bound.
-        best_lower = best_upper;
-    }
+    // plus any un-processed queue entries). With no box left alive the function
+    // is undefined on the whole domain and the bound is +∞.
+    let complete = heap.is_empty();
+    leaves.retain(|(lb, _)| *lb <= best_upper);
+    let best_lower = leaves
+        .iter()
+        .map(|(lb, _)| *lb)
+        .chain(heap.iter().map(|it| it.lb))
+        .fold(f64::INFINITY, f64::min);
 
     MinimizationResult {
         best_lower,
         best_upper,
         leaves: leaves.into_iter().map(|(_, b)| b).collect(),
         node_count,
+        complete,
         mode: if opts.use_taylor {
             "taylor"
         } else {
@@ -251,90 +270,160 @@ pub fn minimize_global(
     }
 }
 
-/// Interval Newton root isolation in one dimension.
-///
-/// Contracts boxes around roots of `g(x) = 0` using
-/// `N(X) = m − g(m) / G′(X)` (with `m = mid(X)` and `G′` an interval enclosure
-/// of the derivative obtained by reverse-mode AD). When the derivative
-/// enclosure contains `0` the Newton operator is not applicable and the box is
-/// split cleanly.
-pub fn interval_newton_1d(g: &Expr, g_root: NodeId, domain: Interval, eps: f64) -> Vec<Interval> {
-    let mut worklist = vec![domain];
-    let mut roots: Vec<Interval> = Vec::new();
-    let mut iters = 0usize;
-    const MAX_ITERS: usize = 100_000;
-
-    while let Some(x) = worklist.pop() {
-        iters += 1;
-        if iters > MAX_ITERS {
-            // Out of budget: return the unprocessed boxes as well, since any
-            // of them may still contain a root.
-            roots.push(x);
-            roots.extend(worklist.drain(..).filter(|b| !b.is_empty()));
-            break;
-        }
-        if x.is_empty() {
-            continue;
-        }
-        if x.width_up() <= eps {
-            roots.push(x);
-            continue;
-        }
-
-        let bx = BoxDomain::new(vec![x]);
-        let enc_g = g.eval_interval(g_root, &bx);
-        if !enc_g.contains(0.0) {
-            continue; // no root in this box (g does not change sign through 0)
-        }
-
-        let (_v, grads) = g.interval_gradient(g_root, &bx);
-        let gprime = grads[0];
-        if gprime.lo <= 0.0 && gprime.hi >= 0.0 {
-            // derivative straddles 0 → split instead of applying Newton
-            let (l, r) = split_interval(x);
-            worklist.push(l);
-            worklist.push(r);
-            continue;
-        }
-
-        // N(X) needs an *enclosure* of g(m); a rounded f64 value of g(m) can
-        // be off by far more than one ulp (cancellation).
-        let m = x.mid();
-        let gm = g.eval_interval(g_root, &BoxDomain::new(vec![Interval::new(m, m)]));
-        if gm.is_empty() {
-            let (l, r) = split_interval(x);
-            worklist.push(l);
-            worklist.push(r);
-            continue;
-        }
-        let n = Interval::new(m, m).sub(gm.div(gprime));
-        let contracted = x.intersect(n);
-        if contracted.is_empty() {
-            continue; // Newton proved there is no root in X
-        }
-        if contracted.width_up() >= x.width_up() {
-            // No progress: split.
-            let (l, r) = split_interval(x);
-            worklist.push(l);
-            worklist.push(r);
-            continue;
-        }
-        worklist.push(contracted);
-    }
-
-    roots
+/// One result of [`find_roots_1d`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RootEnclosure {
+    pub interval: Interval,
+    /// `true` when the interval is proven to contain exactly one root. `false`
+    /// marks a candidate that could be neither proven nor excluded: a multiple
+    /// root, a root on the edge of the domain, or a near miss.
+    pub verified: bool,
 }
 
-fn split_interval(x: Interval) -> (Interval, Interval) {
-    let m = x.mid();
-    let m = if m <= x.lo {
-        x.hi
-    } else if m >= x.hi {
-        x.lo
-    } else {
-        m
-    };
-    (Interval::new(x.lo, m), Interval::new(m, x.hi))
+/// The Newton image `N(X) = m − g(m) / G′(X)` with `m = mid(X)`. `None` when
+/// the operator is not applicable: the derivative may vanish, or `g` is not
+/// proven to be defined on all of `X` (Newton's step across a pole would
+/// discard roots on the other side).
+fn newton_image(g: &Expr, g_root: NodeId, x: Interval) -> Option<Interval> {
+    let gprime = g.gradient_if_defined(g_root, &BoxDomain::new(vec![x]))?[0];
+    if gprime.is_empty() || gprime.contains(0.0) {
+        return None;
+    }
+    // N(X) needs an *enclosure* of g(m); a rounded f64 value of g(m) can be off
+    // by far more than one ulp (cancellation).
+    let m = Interval::new(x.mid(), x.mid());
+    let gm = g.eval_interval(g_root, &BoxDomain::new(vec![m]));
+    let n = m.sub(gm.div(gprime));
+    (!n.is_empty()).then_some(n)
+}
+
+/// `N(X)` strictly inside `X` proves that `X` holds exactly one root.
+fn strictly_inside(n: Interval, x: Interval) -> bool {
+    x.lo < n.lo && n.hi < x.hi
+}
+
+/// Find all roots of the one-variable expression `g` in `domain`.
+///
+/// Contracts boxes with the interval Newton operator
+/// `N(X) = m − g(m) / G′(X)` and bisects where it does not apply. Every root
+/// in `domain` lies in one of the returned intervals, which are disjoint and
+/// sorted. Boxes are refined until they are at most `eps` wide or cannot be
+/// refined further; neighbouring candidates are merged, so an unverified
+/// interval can be wider than `eps`.
+pub fn find_roots_1d(g: &Expr, g_root: NodeId, domain: Interval, eps: f64) -> Vec<RootEnclosure> {
+    let mut worklist = vec![(domain, false)];
+    let mut found: Vec<RootEnclosure> = Vec::new();
+    const MAX_ITERS: usize = 100_000;
+
+    for _ in 0..MAX_ITERS {
+        let Some((x, verified)) = worklist.pop() else {
+            break;
+        };
+        // No root in this box if the enclosure of g excludes 0.
+        let value = g.eval_interval(g_root, &BoxDomain::new(vec![x]));
+        if !verified && !value.contains(0.0) {
+            continue;
+        }
+        let small = x.width_up() <= eps || !x.is_splittable();
+        if !(small && verified) {
+            if let Some(n) = newton_image(g, g_root, x) {
+                let contracted = x.intersect(n);
+                if contracted.is_empty() {
+                    continue; // Newton proved there is no root in X
+                }
+                let verified = verified || strictly_inside(n, x);
+                if contracted.width_up() < x.width_up() {
+                    worklist.push((contracted, verified));
+                    continue;
+                }
+                if verified {
+                    // At the limit of what the arithmetic can resolve.
+                    found.push(RootEnclosure {
+                        interval: x,
+                        verified,
+                    });
+                    continue;
+                }
+            }
+        }
+        if small {
+            found.push(RootEnclosure {
+                interval: x,
+                verified,
+            });
+        } else {
+            let (l, r) = x.bisect();
+            worklist.push((r, false));
+            worklist.push((l, false));
+        }
+    }
+    // Out of budget: the unprocessed boxes may still contain roots.
+    found.extend(
+        worklist
+            .iter()
+            .map(|&(interval, verified)| RootEnclosure { interval, verified }),
+    );
+    merge_candidates(g, g_root, domain, found)
+}
+
+/// Join touching results (a root on a bisection point shows up in both halves)
+/// and try once more to verify each joined candidate on a slightly larger
+/// interval, where the root is no longer on the edge.
+fn merge_candidates(
+    g: &Expr,
+    g_root: NodeId,
+    domain: Interval,
+    mut found: Vec<RootEnclosure>,
+) -> Vec<RootEnclosure> {
+    found.retain(|r| !r.interval.is_empty());
+    found.sort_by(|a, b| a.interval.lo.total_cmp(&b.interval.lo));
+    let mut out: Vec<RootEnclosure> = Vec::new();
+    for r in found {
+        match out.last_mut() {
+            Some(last) if r.interval.lo <= last.interval.hi => {
+                last.interval = last.interval.hull(r.interval);
+                last.verified = false;
+            }
+            _ => out.push(r),
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].verified {
+            continue;
+        }
+        let x = out[i].interval;
+        let pad = x.width_up().max(x.mag() * 4.0 * f64::EPSILON);
+        // Stay clear of the neighbours: their roots are counted there.
+        let below = if i == 0 {
+            domain.lo
+        } else {
+            out[i - 1].interval.hi
+        };
+        let above = out.get(i + 1).map_or(domain.hi, |r| r.interval.lo);
+        let wide = Interval::new((x.lo - pad).max(below), (x.hi + pad).min(above));
+        if let Some(n) = newton_image(g, g_root, wide) {
+            if strictly_inside(n, wide) {
+                // Exactly one root in `wide`, it lies in N, and every root of
+                // the domain that is in `wide` is also in `x`.
+                let both = x.intersect(n);
+                if !both.is_empty() {
+                    out[i] = RootEnclosure {
+                        interval: both,
+                        verified: true,
+                    };
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The intervals of [`find_roots_1d`] without their verification status.
+pub fn interval_newton_1d(g: &Expr, g_root: NodeId, domain: Interval, eps: f64) -> Vec<Interval> {
+    find_roots_1d(g, g_root, domain, eps)
+        .into_iter()
+        .map(|r| r.interval)
+        .collect()
 }
 
 #[cfg(test)]
@@ -454,6 +543,140 @@ mod tests {
         assert!(r.leaves.is_empty());
         assert_eq!(r.best_upper, f64::INFINITY);
         assert_eq!(r.best_lower, f64::INFINITY);
+    }
+
+    fn minimize(src: &str, dims: &[(f64, f64)], opts: &SolverOptions) -> MinimizationResult {
+        let p = veribound_expr::parse(src).unwrap();
+        let dims = dims.iter().map(|&(lo, hi)| Interval::new(lo, hi)).collect();
+        minimize_global(&p.expr, p.root, &BoxDomain::new(dims), opts)
+    }
+
+    fn roots(src: &str, lo: f64, hi: f64, eps: f64) -> Vec<RootEnclosure> {
+        let p = veribound_expr::parse(src).unwrap();
+        find_roots_1d(&p.expr, p.root, Interval::new(lo, hi), eps)
+    }
+
+    fn both_modes(mut check: impl FnMut(SolverOptions)) {
+        for use_taylor in [false, true] {
+            check(SolverOptions {
+                use_taylor,
+                max_nodes: 20_000,
+                ..Default::default()
+            });
+        }
+    }
+
+    #[test]
+    fn a_pole_inside_the_box_is_not_monotone() {
+        // x^-1 has derivative −x^-2 < 0 on both sides of 0, but it is unbounded
+        // below on [-1, 1]. The box used to be contracted to x = 1, which gave
+        // the "certified" minimum 1.
+        both_modes(|o| {
+            let r = minimize("x^-1", &[(-1.0, 1.0)], &o);
+            assert!(r.best_lower <= -1e6, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn upper_bound_needs_a_point_where_the_function_is_defined() {
+        // The root is only defined for x ≥ 2, where the function is ≥ 5 + x.
+        // Below, the interval enclosure of x·x − x·x − … is not empty although
+        // the function has no value there, and its upper end used to count.
+        both_modes(|o| {
+            let r = minimize(
+                "sqrt((x-2)*(x*x+1) + x*x - x*x) + 5 + x",
+                &[(-6.0, 3.0)],
+                &o,
+            );
+            assert!(r.best_lower <= 7.0 && 7.0 <= r.best_upper, "{r:?}");
+            assert!(r.best_upper < 7.2, "{r:?}");
+            // Defined nowhere: no finite upper bound may be claimed.
+            let r = minimize("sqrt(x - x - 0.5)", &[(0.0, 2.0)], &o);
+            assert_eq!(r.best_upper, f64::INFINITY);
+        });
+    }
+
+    #[test]
+    fn unbounded_and_huge_boxes_are_searched() {
+        // The midpoint of [0, inf] was 0 and that of [-MAX, MAX] was MAX, so
+        // bisection made no progress and ran into the node cap.
+        for hi in [f64::INFINITY, f64::MAX] {
+            let o = SolverOptions::default();
+            let r = minimize("(x-3)^2 + 1", &[(-hi, hi)], &o);
+            assert!(r.complete && r.node_count < 10_000, "{r:?}");
+            assert!(r.best_lower <= 1.0 && 1.0 <= r.best_upper, "{r:?}");
+            assert!(r.bracket_width() < 1e-2, "{r:?}");
+        }
+        // Decreasing towards +inf: there is no face to contract to.
+        let r = minimize(
+            "exp(-x)",
+            &[(0.0, f64::INFINITY)],
+            &SolverOptions::default(),
+        );
+        assert!(
+            r.best_lower <= 0.0 && r.best_upper > 0.0 && r.best_upper < 1e-3,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn unreachable_eps_terminates() {
+        // Boxes one ulp wide cannot be split. They used to be requeued until
+        // the node cap.
+        let o = SolverOptions {
+            eps: 1e-300,
+            ..Default::default()
+        };
+        let r = minimize("(x-1/3)^2 + 1", &[(0.0, 1.0)], &o);
+        assert!(r.complete, "{} nodes", r.node_count);
+        assert!(r.best_lower <= 1.0 && 1.0 <= r.best_upper);
+    }
+
+    #[test]
+    fn half_open_domains_give_finite_bounds() {
+        // min of 1/x + x on (0, 4] is 2 at x = 1. The box that touches the pole
+        // used to have the lower bound −inf for ever.
+        both_modes(|o| {
+            let r = minimize("1/x + x", &[(0.0, 4.0)], &o);
+            assert!(r.best_lower <= 2.0 && 2.0 <= r.best_upper, "{r:?}");
+            assert!(r.bracket_width() < 0.01, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn newton_does_not_step_across_a_pole() {
+        // 1/x − 0.5 has the root 2. On [-10, 3] the derivative −1/x² encloses
+        // to a strictly negative interval, and the Newton step from −3.5 used to
+        // discard everything right of −3.5.
+        let r = roots("x^-1 - 0.5", -10.0, 3.0, 1e-9);
+        assert!(
+            r.iter().any(|r| r.verified && r.interval.contains(2.0)),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn roots_are_verified_or_marked_as_candidates() {
+        // A simple root on the first bisection point.
+        let r = roots("x^3 - x", -2.0, 2.0, 1e-12);
+        assert_eq!(r.len(), 3, "{r:?}");
+        for (r, x) in r.iter().zip([-1.0, 0.0, 1.0]) {
+            assert!(r.verified && r.interval.contains(x), "{r:?}");
+        }
+        // A double root cannot be verified and must not be claimed.
+        let r = roots("(x-1)^2", 0.0, 3.0, 1e-9);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(!r[0].verified && r[0].interval.contains(1.0));
+        assert!(roots("x^2 + 1", -5.0, 5.0, 1e-9).is_empty());
+        // The function has no value left of 1.
+        assert!(roots("sqrt(x - 1) + 1", -5.0, 5.0, 1e-9).is_empty());
+        // Unbounded domain.
+        let r = roots("exp(x) - 5", f64::NEG_INFINITY, f64::INFINITY, 1e-12);
+        assert!(
+            r.iter()
+                .any(|r| r.verified && r.interval.contains(5f64.ln())),
+            "{r:?}"
+        );
     }
 
     #[test]

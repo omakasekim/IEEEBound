@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+Soundness fixes. The first four gave wrong "certified" results and have
+regression tests; the last two could:
+
+- A pole inside a box counted as monotone: `1/x` written as `x^-1` on `[-1, 1]`
+  got the certified minimum 1, although it is unbounded below. Monotonicity is
+  now used only where the function is proven to be defined on the whole box.
+- The upper end of an enclosure counted as an upper bound on the minimum even
+  where the function has no value: `sqrt(x - x - 0.5)`, defined nowhere, got a
+  finite minimum, and boxes holding the true minimum could be discarded.
+- Interval Newton stepped across poles and lost roots: `x^-1 - 0.5` on
+  `[-10, 3]` returned no root instead of 2.
+- The derivative of `x^i32::MIN` overflowed: a panic in debug builds, a wrong
+  exponent in release builds.
+- `exp`, `ln`, `sin` and `cos` were widened by one ulp, which assumes a math
+  library more accurate than Rust promises. Now 4 ulps, and the assumption is
+  documented. Extrema of `sin`/`cos` are located with a proven error margin.
+- The CLI rounded certified bounds to 13 digits for display, which could move
+  them past the true minimum, and called unproven candidate boxes "found" roots.
+
+Other fixes:
+
+- Bisection made no progress on unbounded boxes, on `[-f64::MAX, f64::MAX]` and
+  on boxes one ulp wide, and ran into the node limit.
+- `eval_f64` followed every path through shared sub-expressions (exponential
+  time), and deep expressions overflowed the stack. Both are linear scans now.
+- JSON output contained `inf`, which is not JSON; infinite bounds are `null`.
+- Misspelt flags were ignored and the default was used; they are errors now.
+- The library example in the README did not compile; it is a test now.
+
+Added:
+
+- `--expr` for your own functions in `minimize` and `roots`, `--domain` for
+  `roots`, `--max-nodes`, `--help` and `--version`; `veribound_expr::parse`.
+- `find_roots_1d` proves that an interval holds exactly one root, or marks it as
+  a candidate. Touching candidates are merged.
+- `Expr::eval_defined`, `Expr::gradient_if_defined`, `Interval::recip_hull`,
+  `Interval::bisect`, `MinimizationResult::complete`.
+- Exact-arithmetic tests for the interval operations and randomized tests for
+  the solver and the root finder.
+
+Changed:
+
+- Tighter enclosures: exact sums and negations are not widened, `u*u` is known to
+  be a square, `1/[0, b]` keeps its finite end, and Taylor mode intersects with
+  the interval enclosure. Himmelblau in Taylor mode (degree 4, eps 5e-3) takes
+  135 nodes instead of 315, Rosenbrock in interval mode 127 instead of 930.
+
+Earlier in this cycle:
+
 - CI (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy
   --all-targets -D warnings`, tests in debug and release on Ubuntu and macOS,
   the differential test at its default 3000 cases in each of those four
