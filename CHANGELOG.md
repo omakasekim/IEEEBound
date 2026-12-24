@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-24
 
 Soundness fixes. The first four gave wrong "certified" results and have
 regression tests; the last two could:
